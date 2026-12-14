@@ -1,0 +1,166 @@
+package com.telecloud.drive
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+data class DriveEntry(
+    val path: String,
+    val name: String,
+    val type: String, // "dir" or "file"
+    val size: Long,
+    val mime: String,
+    val encrypted: Boolean,
+    val mtime: Long
+) {
+    val isDir: Boolean get() = type == "dir"
+    val ext: String get() = name.substringAfterLast('.', "").lowercase(Locale.US)
+}
+
+data class SignedUrls(
+    val path: String,
+    val streamUrl: String,
+    val previewUrl: String,
+    val downloadUrl: String
+)
+
+data class ExportPart(
+    val partNumber: Int,
+    val fileCount: Int,
+    val totalBytes: Long,
+    val oversized: Boolean
+)
+
+data class ExportPlan(
+    val rootPath: String,
+    val maxPartBytes: Long,
+    val oversizedPolicy: String,
+    val totalFiles: Int,
+    val totalBytes: Long,
+    val partCount: Int,
+    val parts: List<ExportPart>
+)
+
+data class ServerStatus(
+    val username: String,
+    val tgHasKeys: Boolean,
+    val tgAuthorized: Boolean,
+    val tgName: String,
+    val tgUsername: String,
+    val channelTitle: String,
+    val vaultEnabled: Boolean,
+    val vaultUnlocked: Boolean,
+    val encryptionMode: String,
+    val fileCount: Int,
+    val totalBytes: Long,
+    val webdavUrl: String
+)
+
+data class SyncRule(
+    val id: String,
+    val name: String,
+    val treeUri: String,
+    val remoteFolder: String,
+    val enabled: Boolean = true,
+    val includeSubfolders: Boolean = true,
+    val syncImages: Boolean = true,
+    val syncVideos: Boolean = false,
+    val syncDocs: Boolean = false,
+    val syncAudio: Boolean = false,
+    val syncArchives: Boolean = false,
+    val customExtensions: String = ""
+) {
+    fun matchesFileName(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext.isBlank()) return false
+        val customSet = customExtensions
+            .split(',', ';', ' ')
+            .map { it.trim().trimStart('.').lowercase(Locale.US) }
+            .filter { it.isNotBlank() }
+            .toSet()
+        if (customSet.contains(ext)) return true
+        if (syncImages && ext in IMAGE_EXTS) return true
+        if (syncVideos && ext in VIDEO_EXTS) return true
+        if (syncDocs && ext in DOC_EXTS) return true
+        if (syncAudio && ext in AUDIO_EXTS) return true
+        if (syncArchives && ext in ARCHIVE_EXTS) return true
+        return false
+    }
+
+    fun summaryTypes(): String {
+        val list = mutableListOf<String>()
+        if (syncImages) list += "Images"
+        if (syncVideos) list += "Videos"
+        if (syncDocs) list += "Docs"
+        if (syncAudio) list += "Audio"
+        if (syncArchives) list += "Archives"
+        if (customExtensions.isNotBlank()) list += "Custom($customExtensions)"
+        return if (list.isEmpty()) "None" else list.joinToString(", ")
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("treeUri", treeUri)
+        put("remoteFolder", remoteFolder)
+        put("enabled", enabled)
+        put("includeSubfolders", includeSubfolders)
+        put("syncImages", syncImages)
+        put("syncVideos", syncVideos)
+        put("syncDocs", syncDocs)
+        put("syncAudio", syncAudio)
+        put("syncArchives", syncArchives)
+        put("customExtensions", customExtensions)
+    }
+
+    companion object {
+        val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "dng", "raw", "avif")
+        val VIDEO_EXTS = setOf("mp4", "mkv", "mov", "webm", "avi", "3gp", "m4v", "ts")
+        val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "epub", "json")
+        val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus")
+        val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "apk")
+
+        fun fromJson(o: JSONObject) = SyncRule(
+            id = o.optString("id"),
+            name = o.optString("name", "Folder Sync"),
+            treeUri = o.optString("treeUri"),
+            remoteFolder = o.optString("remoteFolder", "/PhoneBackup"),
+            enabled = o.optBoolean("enabled", true),
+            includeSubfolders = o.optBoolean("includeSubfolders", true),
+            syncImages = o.optBoolean("syncImages", true),
+            syncVideos = o.optBoolean("syncVideos", false),
+            syncDocs = o.optBoolean("syncDocs", false),
+            syncAudio = o.optBoolean("syncAudio", false),
+            syncArchives = o.optBoolean("syncArchives", false),
+            customExtensions = o.optString("customExtensions", "")
+        )
+
+        fun listFromJson(raw: String): List<SyncRule> {
+            if (raw.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).map { fromJson(arr.getJSONObject(it)) }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        fun listToJson(rules: List<SyncRule>): String {
+            val arr = JSONArray()
+            rules.forEach { arr.put(it.toJson()) }
+            return arr.toString()
+        }
+    }
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var v = bytes.toDouble()
+    var i = -1
+    while (v >= 1024.0 && i < units.size - 1) {
+        v /= 1024.0
+        i++
+    }
+    return String.format(Locale.US, if (v >= 100) "%.0f %s" else "%.1f %s", v, units[i])
+}

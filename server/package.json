@@ -1,0 +1,19 @@
+{
+  "name": "telecloud-drive-server",
+  "version": "1.0.0",
+  "description": "Self-hosted headless Telegram cloud storage server with WebDAV, zero-download streaming/previews, AES-256-CTR vault, and size-capped ZIP evacuation",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node --max-old-space-size=128 src/server.js"
+  },
+  "dependencies": {
+    "big-integer": "^1.6.52",
+    "mammoth": "^1.8.0",
+    "qrcode": "^1.5.4",
+    "telegram": "^2.26.22",
+    "xlsx": "^0.18.5"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,16 @@
+node_modules/
+data/
+releases/*.apk
+releases/*.zip
+*.key
+*.pem
+*.jks
+*.keystore
+.env
+.env.*
+server/public/downloads/*.apk
+server/public/downloads/*.zip
+android-app/.gradle/
+android-app/**/build/
+android-app/local.properties
+.DS_Store

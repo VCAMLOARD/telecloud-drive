@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TeleCloud Drive</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="loginView" class="login-wrap">
+    <form id="loginForm" class="login-card">
+      <h1>TeleCloud Drive</h1>
+      <p>Personal encrypted cloud storage powered by your secondary Telegram account.</p>
+      <div class="field">
+        <label>Username</label>
+        <input id="loginUser" value="admin" autocomplete="username" required>
+      </div>
+      <div class="field">
+        <label>Password</label>
+        <input id="loginPass" type="password" autocomplete="current-password" required>
+      </div>
+      <button type="submit" class="primary" style="width:100%">Sign In</button>
+      <div id="loginErr" class="err hidden"></div>
+    </form>
+  </div>
+
+  <div id="appView" class="hidden">
+    <div class="topbar">
+      <div class="brand">☁️ TeleCloud Drive</div>
+      <div class="pills">
+        <span id="tgPill" class="pill warn">Telegram: Not Linked</span>
+        <span id="vaultPill" class="pill">Vault: Off</span>
+        <span id="statsPill" class="pill">0 files</span>
+        <button id="logoutBtn">Sign Out</button>
+      </div>
+    </div>
+
+    <div class="nav-tabs">
+      <button class="tab-btn active" data-tab="driveTab">📁 My Drive</button>
+      <button class="tab-btn" data-tab="telegramTab">✈️ Telegram Account</button>
+      <button class="tab-btn" data-tab="vaultTab">🔒 Encryption Vault</button>
+      <button class="tab-btn" data-tab="backupTab">📦 Bulk Backup Export</button>
+      <button class="tab-btn" data-tab="devicesTab">📱 Connect Devices & WebDAV</button>
+    </div>
+
+    <div class="container">
+      <!-- DRIVE TAB -->
+      <section id="driveTab">
+        <div class="toolbar">
+          <div id="breadcrumbs" class="breadcrumbs"></div>
+          <div class="actions-row">
+            <input id="searchInput" class="search-input" placeholder="Search files or folders...">
+            <button id="newFolderBtn">+ New Folder</button>
+            <label class="primary" style="padding:8px 14px;border-radius:9px;cursor:pointer;border:1px solid var(--accent);background:var(--accent-strong);font-weight:600">
+              ⬆️ Upload Files
+              <input id="fileInput" type="file" multiple hidden>
+            </label>
+          </div>
+        </div>
+
+        <div id="uploadProgressBox" class="upload-bar hidden">
+          <div style="display:flex;justify-content:space-between;font-size:13px">
+            <span id="uploadLabel">Uploading...</span>
+            <span id="uploadPct">0%</span>
+          </div>
+          <div class="progress-track"><div id="uploadFill" class="progress-fill"></div></div>
+        </div>
+
+        <div id="fileList" class="file-table"></div>
+      </section>
+
+      <!-- TELEGRAM ACCOUNT TAB -->
+      <section id="telegramTab" class="hidden">
+        <div class="panel-card">
+          <h2>Secondary Telegram Storage Account</h2>
+          <p>Use a separate/secondary Telegram account with your own <code>api_id</code> and <code>api_hash</code> from <strong>my.telegram.org</strong> so your main Telegram account stays completely isolated.</p>
+          <div id="tgConnectedBox" class="hidden" style="margin-bottom:16px">
+            <div class="code-pill" id="tgAccountInfo"></div>
+            <div style="margin-top:10px">
+              <button id="tgLogoutBtn" class="danger">Unlink Telegram Account</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <h3>1. App API Keys (my.telegram.org)</h3>
+              <div class="field"><label>API ID</label><input id="tgApiId" placeholder="e.g. 12345678"></div>
+              <div class="field"><label>API Hash</label><input id="tgApiHash" placeholder="32-char hex string"></div>
+              <button id="saveTgKeysBtn" class="primary">Save & Validate API Keys</button>
+            </div>
+
+            <div>
+              <h3>2. Sign In to Secondary Account</h3>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+                <button id="qrStartBtn" class="primary">Scan QR Code (Recommended)</button>
+              </div>
+              <div id="qrWrap" class="hidden">
+                <div class="qr-box"><img id="qrImg" width="220" height="220" alt="Telegram QR"></div>
+                <p id="qrStatusText" style="font-size:13px;color:var(--accent)">Open Telegram on your secondary account → Settings → Devices → Link Desktop Device</p>
+              </div>
+              <hr style="border-color:var(--border);margin:14px 0">
+              <div class="field"><label>Or Phone Number (with country code)</label><input id="tgPhone" placeholder="+91..."></div>
+              <button id="sendCodeBtn">Send Login Code</button>
+              <div id="codeBox" class="hidden" style="margin-top:10px">
+                <div class="field"><label>Verification Code</label><input id="tgCode" placeholder="12345"></div>
+                <button id="verifyCodeBtn" class="primary">Verify Code</button>
+              </div>
+              <div id="twoFaBox" class="hidden" style="margin-top:10px">
+                <div class="field"><label>Telegram 2FA Password</label><input id="tg2faPass" type="password"></div>
+                <button id="verify2faBtn" class="primary">Unlock 2FA</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ENCRYPTION VAULT TAB -->
+      <section id="vaultTab" class="hidden">
+        <div class="panel-card">
+          <h2>Zero-Knowledge AES-256-CTR Encryption Vault</h2>
+          <p>Files encrypted with AES-256-CTR are scrambled with random filenames before reaching Telegram, while still allowing instant byte-range video seeking. Keep your password safe — forgotten passwords cannot recover encrypted files.</p>
+          <div id="vaultSetupBox" class="hidden">
+            <div class="field"><label>Create Vault Passphrase (min 6 chars)</label><input id="vaultNewPass" type="password"></div>
+            <div class="field">
+              <label>Encryption Scope</label>
+              <select id="vaultSetupMode">
+                <option value="vault">Vault Mode — Encrypt everything inside /Encrypted only (Recommended)</option>
+                <option value="full">Full Drive Mode — Encrypt all newly uploaded files everywhere</option>
+              </select>
+            </div>
+            <button id="vaultSetupBtn" class="primary">Enable Encryption Vault</button>
+          </div>
+          <div id="vaultManageBox" class="hidden">
+            <p id="vaultStatusLine"></p>
+            <div id="vaultUnlockRow" class="field" style="max-width:360px">
+              <label>Vault Passphrase</label>
+              <input id="vaultUnlockPass" type="password">
+              <div style="margin-top:8px;display:flex;gap:8px">
+                <button id="vaultUnlockBtn" class="primary">Unlock Vault</button>
+                <button id="vaultLockBtn" class="hidden">Lock Vault</button>
+              </div>
+            </div>
+            <div class="field" style="max-width:420px;margin-top:16px">
+              <label>Active Encryption Scope</label>
+              <select id="vaultModeSelect">
+                <option value="vault">Vault Mode (/Encrypted folder only)</option>
+                <option value="full">Full Drive Mode (all new uploads)</option>
+              </select>
+              <button id="vaultSaveModeBtn" style="margin-top:8px">Apply Mode</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- BULK EVACUATION BACKUP TAB -->
+      <section id="backupTab" class="hidden">
+        <div class="panel-card">
+          <h2>Size-Capped Bulk & Part-by-Part Evacuation Download</h2>
+          <p>Download your entire cloud drive or any folder as clean streaming ZIP archives split by your maximum file size cap (zero server disk needed). Ideal if you ever want to pull your data off Telegram quickly.</p>
+          <div class="grid-2">
+            <div class="field">
+              <label>Folder Scope</label>
+              <input id="exportRoot" value="/" placeholder="/ or /Photos">
+            </div>
+            <div class="field">
+              <label>Maximum Size Per Download Part</label>
+              <select id="exportLimit">
+                <option value="524288000">500 MB per ZIP part</option>
+                <option value="1073741824">1 GB per ZIP part</option>
+                <option value="2147483648" selected>2 GB per ZIP part</option>
+                <option value="5368709120">5 GB per ZIP part</option>
+                <option value="10737418240">10 GB per ZIP part</option>
+                <option value="0">Full Data (Single Archive)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field" style="max-width:420px">
+            <label>If an Individual File Exceeds Part Limit</label>
+            <select id="exportPolicy">
+              <option value="split">Split large file across .part001, .part002 chunks (strictly obeys cap)</option>
+              <option value="separate">Place oversized file in its own dedicated ZIP part</option>
+            </select>
+          </div>
+          <button id="calcExportBtn" class="primary">Calculate Download Parts</button>
+          <div id="exportPlanOut" style="margin-top:16px"></div>
+        </div>
+      </section>
+
+      <!-- CONNECT DEVICES & WEBDAV TAB -->
+      <section id="devicesTab" class="hidden">
+        <div class="grid-2">
+          <div class="panel-card">
+            <h2>WebDAV Network Drive URL</h2>
+            <p>Connect any network-capable file explorer (CX File Explorer, Solid Explorer, Material Files, Kodi, VLC, macOS Finder, Windows 11) using HTTP Basic Auth with your TeleCloud username & password.</p>
+            <div class="code-pill" id="webdavUrlBox"></div>
+            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+              <button id="copyWebdavBtn">Copy WebDAV URL</button>
+            </div>
+            <div style="margin-top:16px">
+              <h3>Pair Android / TV App (Scan in App)</h3>
+              <div class="qr-box"><img id="pairQrImg" width="200" height="200" alt="Pairing QR"></div>
+            </div>
+          </div>
+          <div class="panel-card">
+            <h2>Download Native Apps</h2>
+            <p>Install on your Android Phone, Smart Android TV (Mi Box), or Windows 11 Laptop (Icedrive-style T:\ Virtual Drive).</p>
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <a href="/downloads/TeleCloud.apk" style="text-decoration:none"><button class="primary" style="width:100%">📱 Download Android + TV APK (TeleCloud.apk)</button></a>
+              <a href="/downloads/TeleCloud-Windows11-VirtualDrive.zip" style="text-decoration:none"><button style="width:100%">💻 Download Windows 11 Virtual Drive Manager (.zip)</button></a>
+            </div>
+            <hr style="border-color:var(--border);margin:18px 0">
+            <h3>Change Server Admin Password</h3>
+            <div class="field"><label>Current Password</label><input id="curPass" type="password"></div>
+            <div class="field"><label>New Password (min 8 chars)</label><input id="newPass" type="password"></div>
+            <button id="changePassBtn">Update Password</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- PREVIEW MODAL -->
+  <div id="previewModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong id="previewTitle">Preview</strong>
+        <div style="display:flex;gap:8px">
+          <button id="previewSaveBtn">⬇️ Save to Device</button>
+          <button id="previewCloseBtn">✕ Close</button>
+        </div>
+      </div>
+      <div class="modal-body" id="previewBody"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
