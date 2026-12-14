@@ -38,18 +38,20 @@ class TelegramStorage {
     this.meInfo = null;
     this.channelInfo = null;
     this.quotaPausedUntil = 0;
+    this._senderLocks = new Map();
     if (this.apiId && this.apiHash) {
       this._initClient(session || '');
     }
   }
 
   _initClient(session = '') {
+    this._senderLocks.clear();
     this.client = new TelegramClient(new StringSession(session), this.apiId, this.apiHash, {
       connectionRetries: 10,
       autoReconnect: true,
       receiveUpdates: false,
       deviceModel: 'TeleCloud Drive',
-      appVersion: '1.1.0',
+      appVersion: '1.1.1',
       systemVersion: 'Ubuntu Linux',
     });
     this.client.setLogLevel('error');
@@ -71,7 +73,7 @@ class TelegramStorage {
       autoReconnect: false,
       receiveUpdates: false,
       deviceModel: 'TeleCloud Drive',
-      appVersion: '1.1.0',
+      appVersion: '1.1.1',
       systemVersion: 'Ubuntu Linux',
     });
     probe.setLogLevel('error');
@@ -115,6 +117,20 @@ class TelegramStorage {
     }
     this.connected = true;
     return true;
+  }
+
+  async _acquireSender(dcId) {
+    const key = dcId || 0;
+    const prev = this._senderLocks.get(key) || Promise.resolve();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    this._senderLocks.set(key, prev.then(() => gate, () => gate));
+    await prev.catch(() => {});
+    try {
+      return await this.client.getSender(dcId);
+    } finally {
+      release();
+    }
   }
 
   async checkAuthorized() {
@@ -463,7 +479,7 @@ class TelegramStorage {
         for (let t = 0; ; t++) {
           if (cancelado) throw new Error('Upload cancelled');
           try {
-            const sender = await tg.client.getSender(tg.client.session.dcId);
+            const sender = await tg._acquireSender(tg.client.session.dcId);
             await sender.send(
               grande
                 ? new Api.upload.SaveBigFilePart({ fileId, filePart: i, fileTotalParts: total, bytes })
@@ -650,7 +666,7 @@ class TelegramStorage {
         const msg = await this._message(part, attempt > 0 && state.refRefresh);
         const { dcId: dcDoc, loc } = this._location(msg, part);
         const dcId = state.dcId || dcDoc;
-        const sender = await this.client.getSender(dcId);
+        const sender = await this._acquireSender(dcId);
         const r = await this.client.invokeWithSender(new Api.upload.GetFile({
           location: loc,
           offset: bigInt(offset),

@@ -88,14 +88,16 @@ data class SyncRule(
     val remoteFolder: String,
     val enabled: Boolean = true,
     val includeSubfolders: Boolean = true,
+    val syncAllTypes: Boolean = false,
     val syncImages: Boolean = true,
-    val syncVideos: Boolean = false,
-    val syncDocs: Boolean = false,
+    val syncVideos: Boolean = true,
+    val syncDocs: Boolean = true,
     val syncAudio: Boolean = false,
     val syncArchives: Boolean = false,
     val customExtensions: String = ""
 ) {
     fun matchesFileName(fileName: String): Boolean {
+        if (syncAllTypes) return true
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
         if (ext.isBlank()) return false
         val customSet = customExtensions
@@ -113,6 +115,7 @@ data class SyncRule(
     }
 
     fun summaryTypes(): String {
+        if (syncAllTypes) return "All File Types"
         val list = mutableListOf<String>()
         if (syncImages) list += "Images"
         if (syncVideos) list += "Videos"
@@ -130,6 +133,7 @@ data class SyncRule(
         put("remoteFolder", remoteFolder)
         put("enabled", enabled)
         put("includeSubfolders", includeSubfolders)
+        put("syncAllTypes", syncAllTypes)
         put("syncImages", syncImages)
         put("syncVideos", syncVideos)
         put("syncDocs", syncDocs)
@@ -152,9 +156,10 @@ data class SyncRule(
             remoteFolder = o.optString("remoteFolder", "/PhoneBackup"),
             enabled = o.optBoolean("enabled", true),
             includeSubfolders = o.optBoolean("includeSubfolders", true),
+            syncAllTypes = o.optBoolean("syncAllTypes", false),
             syncImages = o.optBoolean("syncImages", true),
-            syncVideos = o.optBoolean("syncVideos", false),
-            syncDocs = o.optBoolean("syncDocs", false),
+            syncVideos = o.optBoolean("syncVideos", true),
+            syncDocs = o.optBoolean("syncDocs", true),
             syncAudio = o.optBoolean("syncAudio", false),
             syncArchives = o.optBoolean("syncArchives", false),
             customExtensions = o.optString("customExtensions", "")

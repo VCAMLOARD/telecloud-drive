@@ -94,11 +94,12 @@ class ChunkUploadManager {
       aborted: false,
     };
     this.sessions.set(id, session);
+    this.log(`Upload init: ${p} (${total !== null ? total + ' B' : 'stream'}${encrypt ? ', encrypted' : ''})`);
     return {
       uploadId: id,
       path: p,
       encrypt,
-      chunkSizeHint: 12 * 1024 * 1024,
+      chunkSizeHint: 4 * 1024 * 1024,
     };
   }
 
@@ -214,6 +215,7 @@ class ChunkUploadManager {
     if (!s) return;
     s.aborted = true;
     this.sessions.delete(uploadId);
+    this.log(`Upload aborted: ${s.path} (${s.received} B received)`);
     if (s.envio) s.envio.cancel();
     if (s.parts.length) {
       await this.storage.deleteMessages(s.parts.map((p) => p.msgId)).catch(() => {});

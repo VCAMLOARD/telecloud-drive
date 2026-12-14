@@ -184,11 +184,11 @@ class ApiClient(private val prefs: AppPrefs) {
     }
 
     // ---------- Resumable 4 MB Chunked Upload API ----------
-    fun initUpload(targetPath: String, size: Long, mtime: Long, mime: String?): String {
+    fun initUpload(targetPath: String, size: Long?, mtime: Long, mime: String?): String {
         val initPayload = JSONObject()
             .put("path", targetPath)
-            .put("size", size)
             .put("mtime", mtime)
+        if (size != null && size >= 0L) initPayload.put("size", size)
         if (!mime.isNullOrBlank()) initPayload.put("mime", mime)
         return authPost("/api/upload/init", initPayload).getString("uploadId")
     }

@@ -48,7 +48,7 @@ function abrirCofre(cofre, senha) {
     d.setAuthTag(Buffer.from(cofre.tag, 'base64'));
     return Buffer.concat([d.update(Buffer.from(cofre.chave, 'base64')), d.final()]);
   } catch {
-    throw Object.assign(new Error('Wrong encryption password.'), { code: 'SENHA' });
+    throw Object.assign(new Error('Wrong encryption password.'), { code: 'SENHA', status: 403 });
   }
 }
 

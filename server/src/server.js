@@ -104,7 +104,7 @@ function serveStaticFile(req, res, pathname) {
   const headers = {
     'Content-Type': ext === '.css' ? 'text/css; charset=utf-8' : mime,
     'Content-Length': st.size,
-    'Cache-Control': ext === '.apk' || ext === '.zip' ? 'no-cache' : 'public, max-age=300',
+    'Cache-Control': ['.html', '.js', '.css', '.apk', '.zip'].includes(ext) ? 'no-cache' : 'public, max-age=300',
   };
   if (ext === '.apk' || ext === '.zip') {
     headers['Content-Disposition'] = `attachment; filename="${path.basename(safePath)}"`;
@@ -135,7 +135,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.1.0',
+      version: '1.1.1',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -702,6 +702,7 @@ const server = http.createServer(async (req, res) => {
     const codeMap = { ENOENT: 404, EEXIST: 409, EISDIR: 405, ENOTDIR: 409, EPERM: 403, EACCES: 403, EINVAL: 400 };
     const status = e.status || codeMap[e.code] || 500;
     if (status >= 500) log('Server error:', e.stack || e.message);
+    else if (req.url && req.url.startsWith('/api/upload')) log(`API error (${status} ${req.method} ${req.url}): ${e.message}`);
     if (!res.headersSent) {
       sendJson(res, status, { error: e.message || String(e) });
     } else {

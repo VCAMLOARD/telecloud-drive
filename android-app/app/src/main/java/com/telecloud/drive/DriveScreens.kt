@@ -112,15 +112,22 @@ fun queryFileMeta(context: Context, uri: Uri): Triple<String, Long, String?> {
         if (c.moveToFirst()) {
             val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             val si = c.getColumnIndex(OpenableColumns.SIZE)
-            if (ni >= 0) name = c.getString(ni) ?: name
-            if (si >= 0) size = c.getLong(si)
+            if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni) ?: name
+            if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
         }
     }
-    if (size < 0) {
-        size = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+    if (size < 0L) {
+        size = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        } catch (_: Exception) { -1L }
+    }
+    if (size < 0L) {
+        size = try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        } catch (_: Exception) { -1L }
     }
     val mime = context.contentResolver.getType(uri)
-    return Triple(name, size.coerceAtLeast(0L), mime)
+    return Triple(name, size, mime)
 }
 
 private fun sortEntriesList(entries: List<DriveEntry>, sortMode: String): List<DriveEntry> {
@@ -148,11 +155,37 @@ private fun sortEntriesList(entries: List<DriveEntry>, sortMode: String): List<D
 @Composable
 fun LiveTransferBanner() {
     val snap by TransferManager.state.collectAsState()
-    if (!snap.active && !snap.paused && snap.queuedCount == 0) return
+    val hasActive = snap.active || snap.paused || snap.queuedCount > 0 || snap.waitingForWifi
+    val hasNotice = snap.lastError != null || snap.lastResultNote.isNotBlank()
+    if (!hasActive && !hasNotice) return
+
+    if (!hasActive) {
+        val isErr = snap.lastError != null
+        Card(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+            colors = CardDefaults.cardColors(containerColor = if (isErr) Color(0xFF3B1518) else Color(0xFF132A22))
+        ) {
+            Row(
+                modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = snap.lastError ?: snap.lastResultNote,
+                    color = if (isErr) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { TransferManager.dismissNotice() }) { Text("Dismiss") }
+            }
+        }
+        return
+    }
 
     val pct = if (snap.totalBytes > 0L) (snap.doneBytes.toFloat() / snap.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
     val speedTxt = when {
         snap.paused -> "PAUSED"
+        snap.waitingForWifi -> snap.statusNote
         snap.isDownload && snap.downSpeedBps > 0 -> "↓ ${formatSpeed(snap.downSpeedBps)}"
         !snap.isDownload && snap.upSpeedBps > 0 -> "↑ ${formatSpeed(snap.upSpeedBps)}"
         else -> snap.statusNote
@@ -172,10 +205,10 @@ fun LiveTransferBanner() {
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${formatBytes(snap.doneBytes)} / ${formatBytes(snap.totalBytes)} • $speedTxt" +
+                        text = "${formatBytes(snap.doneBytes)} / ${if (snap.totalBytes > 0L) formatBytes(snap.totalBytes) else "?"} • $speedTxt" +
                             if (snap.queuedCount > 0) " • +${snap.queuedCount} queued" else "",
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF38BDF8)
+                        color = if (snap.waitingForWifi) Color(0xFFFBBF24) else Color(0xFF38BDF8)
                     )
                 }
                 IconButton(onClick = { if (snap.paused) TransferManager.resumeAll() else TransferManager.pauseAll() }) {
@@ -189,7 +222,13 @@ fun LiveTransferBanner() {
                     Icon(Icons.Default.Stop, contentDescription = "Halt", tint = Color(0xFFFCA5A5))
                 }
             }
-            LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
+            if (snap.waitingForWifi) {
+                Button(onClick = { TransferManager.allowMobileDataForActiveQueue() }) {
+                    Text("Use Mobile Data Now")
+                }
+            } else {
+                LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
+            }
         }
     }
 }
@@ -262,11 +301,11 @@ fun DriveExplorerTab(
                     try {
                         val (name, size, mime) = queryFileMeta(context, uri)
                         val target = if (currentPath == "/") "/$name" else "$currentPath/$name"
-                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = false, allowMobileData = !prefs.wifiOnly)
+                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = false, allowMobileData = true)
                     } catch (_: Exception) { null }
                 }
             }
-            TransferManager.enqueueUploads(context, jobs, urgent = false, allowMobileData = !prefs.wifiOnly)
+            TransferManager.enqueueUploads(context, jobs, urgent = false, allowMobileData = true)
             onNotify("Queued ${jobs.size} file(s)")
         }
     }
@@ -808,7 +847,7 @@ fun AutoSyncTab(
     var rules by remember { mutableStateOf(prefs.getSyncRules()) }
     var wifiOnly by remember { mutableStateOf(prefs.wifiOnly) }
     var chargingOnly by remember { mutableStateOf(prefs.chargingOnly) }
-    var allowMobileNow by remember { mutableStateOf(false) }
+    var allowMobileNow by remember { mutableStateOf(true) }
 
     var scheduleMode by remember { mutableStateOf(prefs.scheduleMode) }
     var intervalMin by remember { mutableIntStateOf(prefs.syncIntervalMinutes) }
@@ -826,9 +865,10 @@ fun AutoSyncTab(
     var pickedFolderName by remember { mutableStateOf("") }
     var targetRemote by remember { mutableStateOf("/PhoneBackup") }
     var incSubfolders by remember { mutableStateOf(true) }
+    var fAllTypes by remember { mutableStateOf(false) }
     var fImages by remember { mutableStateOf(true) }
-    var fVideos by remember { mutableStateOf(false) }
-    var fDocs by remember { mutableStateOf(false) }
+    var fVideos by remember { mutableStateOf(true) }
+    var fDocs by remember { mutableStateOf(true) }
     var fAudio by remember { mutableStateOf(false) }
     var fArchives by remember { mutableStateOf(false) }
     var customExts by remember { mutableStateOf("") }
@@ -1013,12 +1053,15 @@ fun AutoSyncTab(
                     }
                     OutlinedTextField(value = targetRemote, onValueChange = { targetRemote = it }, label = { Text("2. Target Cloud Folder") }, singleLine = true)
                     Text("3. Select File Formats:", fontWeight = FontWeight.SemiBold)
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fImages, onCheckedChange = { fImages = it }); Text("Images (jpg, png, heic)") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fVideos, onCheckedChange = { fVideos = it }); Text("Videos (mp4, mkv, mov)") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fDocs, onCheckedChange = { fDocs = it }); Text("Documents (pdf, docx, xlsx)") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fAudio, onCheckedChange = { fAudio = it }); Text("Audio (mp3, flac)") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fArchives, onCheckedChange = { fArchives = it }); Text("Archives (zip, 7z, apk)") }
-                    OutlinedTextField(value = customExts, onValueChange = { customExts = it }, label = { Text("Custom exts (e.g. raw,psd)") }, singleLine = true)
+                    Row(verticalAlignment = Alignment.CenterVertically) { Switch(checked = fAllTypes, onCheckedChange = { fAllTypes = it }); Spacer(Modifier.width(8.dp)); Text("Sync All File Types") }
+                    if (!fAllTypes) {
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fImages, onCheckedChange = { fImages = it }); Text("Images (jpg, png, heic)") }
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fVideos, onCheckedChange = { fVideos = it }); Text("Videos (mp4, mkv, mov)") }
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fDocs, onCheckedChange = { fDocs = it }); Text("Documents (pdf, docx, xlsx)") }
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fAudio, onCheckedChange = { fAudio = it }); Text("Audio (mp3, flac)") }
+                        Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fArchives, onCheckedChange = { fArchives = it }); Text("Archives (zip, 7z, apk)") }
+                        OutlinedTextField(value = customExts, onValueChange = { customExts = it }, label = { Text("Custom exts (e.g. raw,psd)") }, singleLine = true)
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = incSubfolders, onCheckedChange = { incSubfolders = it }); Text("Include subfolders") }
                 }
             },
@@ -1033,6 +1076,7 @@ fun AutoSyncTab(
                         remoteFolder = cleanRemote,
                         enabled = true,
                         includeSubfolders = incSubfolders,
+                        syncAllTypes = fAllTypes,
                         syncImages = fImages,
                         syncVideos = fVideos,
                         syncDocs = fDocs,

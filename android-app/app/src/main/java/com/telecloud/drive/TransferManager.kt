@@ -34,9 +34,12 @@ data class TransferSnapshot(
     val totalBytes: Long = 0L,
     val queuedCount: Int = 0,
     val paused: Boolean = false,
+    val waitingForWifi: Boolean = false,
     val upSpeedBps: Long = 0L,
     val downSpeedBps: Long = 0L,
     val statusNote: String = "",
+    val lastError: String? = null,
+    val lastResultNote: String = "",
     val completedVersion: Int = 0
 )
 
@@ -71,12 +74,22 @@ object TransferManager {
 
     @Volatile private var pausedFlag = false
     @Volatile private var haltedFlag = false
+    @Volatile private var forceMobileOverride = false
     @Volatile private var currentCall: Call? = null
     @Volatile private var currentUploadId: String? = null
     @Volatile private var activeApiClient: ApiClient? = null
 
     private val _state = MutableStateFlow(TransferSnapshot())
     val state: StateFlow<TransferSnapshot> = _state.asStateFlow()
+
+    fun allowMobileDataForActiveQueue() {
+        forceMobileOverride = true
+        _state.value = _state.value.copy(waitingForWifi = false, statusNote = "Switching to Mobile Data...")
+    }
+
+    fun dismissNotice() {
+        _state.value = _state.value.copy(lastError = null, lastResultNote = "", statusNote = "")
+    }
 
     private fun startServiceIfNeeded(context: Context) {
         try {
@@ -109,7 +122,11 @@ object TransferManager {
             } else {
                 normalUploads.addAll(mapped)
             }
-            _state.value = _state.value.copy(queuedCount = totalQueuedCountLocked())
+            _state.value = _state.value.copy(
+                queuedCount = totalQueuedCountLocked(),
+                lastError = null,
+                lastResultNote = ""
+            )
         }
         startServiceIfNeeded(appCtx)
         kickWorker(appCtx)
@@ -127,7 +144,11 @@ object TransferManager {
         synchronized(lock) {
             haltedFlag = false
             downloadQueue.addLast(DownloadJob(url, fileName, subFolder, mimeType, expectedSize))
-            _state.value = _state.value.copy(queuedCount = totalQueuedCountLocked())
+            _state.value = _state.value.copy(
+                queuedCount = totalQueuedCountLocked(),
+                lastError = null,
+                lastResultNote = ""
+            )
         }
         startServiceIfNeeded(appCtx)
         kickWorker(appCtx)
@@ -152,18 +173,25 @@ object TransferManager {
             _state.value = _state.value.copy(
                 active = true,
                 activeLabel = "Scanning synced folders...",
+                lastError = null,
+                lastResultNote = "",
                 statusNote = "Checking files on device..."
             )
             val api = ApiClient(prefs)
             val db = SyncLedgerDb(appCtx)
             val scanRes = collectUnsyncedJobs(appCtx, api, db, rules, allowMobileData)
             if (scanRes.jobs.isEmpty()) {
-                val msg = "Up to date (${scanRes.skipped} unchanged)"
+                val errMsg = if (scanRes.unreadableRules.isNotEmpty()) {
+                    "Folder permission expired for ${scanRes.unreadableRules.joinToString()} — re-add folder"
+                } else null
+                val msg = errMsg ?: "Up to date (${scanRes.skipped} unchanged)"
                 prefs.lastSyncSummary = msg
                 _state.value = _state.value.copy(
                     active = totalQueuedCountLockedSynced() > 0,
                     activeLabel = if (totalQueuedCountLockedSynced() > 0) _state.value.activeLabel else "",
                     statusNote = msg,
+                    lastError = errMsg,
+                    lastResultNote = if (errMsg == null) msg else "",
                     completedVersion = _state.value.completedVersion + 1
                 )
             } else {
@@ -175,7 +203,7 @@ object TransferManager {
 
     private fun totalQueuedCountLockedSynced(): Int = synchronized(lock) { totalQueuedCountLocked() }
 
-    data class ScanResult(val jobs: List<UploadJob>, val skipped: Int)
+    data class ScanResult(val jobs: List<UploadJob>, val skipped: Int, val unreadableRules: List<String> = emptyList())
 
     fun collectUnsyncedJobs(
         context: Context,
@@ -185,11 +213,15 @@ object TransferManager {
         allowMobileData: Boolean
     ): ScanResult {
         val jobs = mutableListOf<UploadJob>()
+        val unreadable = mutableListOf<String>()
         var skipped = 0
         for (rule in rules) {
             try {
-                val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(rule.treeUri)) ?: continue
-                if (!rootDoc.exists() || !rootDoc.canRead()) continue
+                val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(rule.treeUri))
+                if (rootDoc == null || !rootDoc.exists() || !rootDoc.canRead()) {
+                    unreadable.add(rule.name)
+                    continue
+                }
                 val candidates = mutableListOf<Pair<String, DocumentFile>>()
                 fun scanDir(dir: DocumentFile, relPrefix: String) {
                     for (child in dir.listFiles()) {
@@ -252,9 +284,11 @@ object TransferManager {
                         }
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                unreadable.add(rule.name)
+            }
         }
-        return ScanResult(jobs, skipped)
+        return ScanResult(jobs, skipped, unreadable)
     }
 
     suspend fun runFolderSyncPass(context: Context): String {
@@ -325,6 +359,7 @@ object TransferManager {
             val db = SyncLedgerDb(appCtx)
             activeApiClient = api
             var uploadedInRun = 0
+            var lastBatchErr: String? = null
             try {
                 while (!haltedFlag) {
                     var nextUpload: UploadJob? = null
@@ -348,12 +383,13 @@ object TransferManager {
                             activeLabel = job.name,
                             isUrgent = job.urgent,
                             doneBytes = 0L,
-                            totalBytes = job.size,
+                            totalBytes = job.size.coerceAtLeast(0L),
                             queuedCount = remaining,
                             paused = pausedFlag,
+                            waitingForWifi = false,
                             upSpeedBps = 0L,
                             downSpeedBps = 0L,
-                            statusNote = if (job.urgent) "Urgent priority upload" else "Uploading..."
+                            statusNote = if (job.urgent) "Urgent priority upload" else "Starting upload..."
                         )
                         try {
                             executeResumableUpload(appCtx, prefs, api, db, job)
@@ -366,7 +402,9 @@ object TransferManager {
                             }
                         } catch (e: Exception) {
                             if (!haltedFlag) {
-                                _state.value = _state.value.copy(statusNote = "Failed ${job.name}: ${e.message}")
+                                val msg = "Failed ${job.name}: ${e.message ?: "Error"}"
+                                lastBatchErr = msg
+                                _state.value = _state.value.copy(statusNote = msg, lastError = msg)
                             }
                         }
                     } else if (nextDownload != null) {
@@ -380,6 +418,7 @@ object TransferManager {
                             totalBytes = dl.expectedSize,
                             queuedCount = remaining,
                             paused = pausedFlag,
+                            waitingForWifi = false,
                             upSpeedBps = 0L,
                             downSpeedBps = 0L,
                             statusNote = "Saving to Downloads/${dl.subFolder}..."
@@ -388,11 +427,14 @@ object TransferManager {
                             executeDownload(appCtx, api, dl)
                             _state.value = _state.value.copy(
                                 statusNote = "Saved ${dl.fileName}",
+                                lastResultNote = "Saved ${dl.fileName}",
                                 completedVersion = _state.value.completedVersion + 1
                             )
                         } catch (e: Exception) {
                             if (!haltedFlag) {
-                                _state.value = _state.value.copy(statusNote = "Download failed: ${e.message}")
+                                val msg = "Download failed: ${e.message ?: "Error"}"
+                                lastBatchErr = msg
+                                _state.value = _state.value.copy(statusNote = msg, lastError = msg)
                             }
                         }
                     }
@@ -400,12 +442,22 @@ object TransferManager {
             } finally {
                 currentUploadId = null
                 currentCall = null
+                forceMobileOverride = false
                 workerRunning.set(false)
                 val finalVer = _state.value.completedVersion
-                val lastNote = if (haltedFlag) "Halted" else _state.value.statusNote
+                val finalErr = if (haltedFlag) null else (lastBatchErr ?: _state.value.lastError)
+                val finalNote = when {
+                    haltedFlag -> "Transfers halted"
+                    finalErr != null -> ""
+                    uploadedInRun > 0 -> "Uploaded $uploadedInRun file(s)"
+                    else -> _state.value.lastResultNote
+                }
                 _state.value = TransferSnapshot(
                     active = false,
-                    statusNote = lastNote,
+                    waitingForWifi = false,
+                    statusNote = if (haltedFlag) "Halted" else (finalErr ?: finalNote),
+                    lastError = finalErr,
+                    lastResultNote = finalNote,
                     completedVersion = finalVer
                 )
                 // Re-check queue in case item arrived during finally
@@ -455,7 +507,19 @@ object TransferManager {
         db: SyncLedgerDb,
         job: UploadJob
     ) {
-        val uploadId = api.initUpload(job.targetPath, job.size, job.mtime, job.mime)
+        while (!haltedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
+            _state.value = _state.value.copy(
+                waitingForWifi = true,
+                statusNote = "Waiting for Wi-Fi — tap 'Use Mobile Data' to upload now",
+                upSpeedBps = 0L
+            )
+            delay(1500)
+        }
+        _state.value = _state.value.copy(waitingForWifi = false)
+        if (haltedFlag) return
+
+        val knownSize = if (job.size >= 0L) job.size else null
+        val uploadId = api.initUpload(job.targetPath, knownSize, job.mtime, job.mime)
         currentUploadId = uploadId
         var stream: InputStream? = null
         try {
@@ -464,17 +528,22 @@ object TransferManager {
             var offset = 0L
             var retries = 0
 
-            while (offset < job.size && !haltedFlag) {
+            while (!haltedFlag && (knownSize == null || offset < knownSize)) {
                 while (pausedFlag && !haltedFlag) {
                     _state.value = _state.value.copy(paused = true, statusNote = "Paused", upSpeedBps = 0L)
                     delay(250)
                 }
                 if (haltedFlag) break
 
-                while (!haltedFlag && !pausedFlag && !job.allowMobileData && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
-                    _state.value = _state.value.copy(statusNote = "Waiting for Wi-Fi (Mobile Data restricted)", upSpeedBps = 0L)
-                    delay(2000)
+                while (!haltedFlag && !pausedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
+                    _state.value = _state.value.copy(
+                        waitingForWifi = true,
+                        statusNote = "Waiting for Wi-Fi — tap 'Use Mobile Data' to upload now",
+                        upSpeedBps = 0L
+                    )
+                    delay(1500)
                 }
+                _state.value = _state.value.copy(waitingForWifi = false)
                 if (haltedFlag || pausedFlag) continue
 
                 if (stream == null) {
@@ -509,9 +578,10 @@ object TransferManager {
                                 lastSampleMs = now
                                 lastSampleWritten = writtenInChunk
                             }
+                            val curDone = chunkStartOffset + writtenInChunk
                             _state.value = _state.value.copy(
-                                doneBytes = chunkStartOffset + writtenInChunk,
-                                totalBytes = job.size,
+                                doneBytes = curDone,
+                                totalBytes = if (knownSize != null) knownSize else curDone,
                                 upSpeedBps = currentSpeed,
                                 statusNote = if (job.urgent) "Urgent transfer active" else "Uploading..."
                             )
@@ -520,7 +590,10 @@ object TransferManager {
                     currentCall = null
                     offset += filled
                     retries = 0
-                    _state.value = _state.value.copy(doneBytes = offset, totalBytes = job.size)
+                    _state.value = _state.value.copy(
+                        doneBytes = offset,
+                        totalBytes = if (knownSize != null) knownSize else offset
+                    )
                 } catch (e: Exception) {
                     currentCall = null
                     if (haltedFlag) break
@@ -540,7 +613,7 @@ object TransferManager {
                         delay(1500L * retries)
                     }
                     val serverReceived = try { api.getUploadStatus(uploadId) } catch (_: Exception) { offset }
-                    offset = serverReceived.coerceIn(0L, job.size)
+                    offset = if (knownSize != null) serverReceived.coerceIn(0L, knownSize) else serverReceived.coerceAtLeast(0L)
                 }
             }
 
@@ -551,7 +624,7 @@ object TransferManager {
 
             api.completeUpload(uploadId)
             if (job.ruleId != null && job.relPath != null) {
-                db.markSynced(job.ruleId, job.relPath, job.size, job.mtime)
+                db.markSynced(job.ruleId, job.relPath, knownSize ?: offset, job.mtime)
             }
         } catch (e: Exception) {
             api.abortUpload(uploadId)
