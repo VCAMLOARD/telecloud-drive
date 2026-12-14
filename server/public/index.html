@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TeleCloud Drive v1.1</title>
+  <title>TeleCloud Drive v1.2</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -40,7 +40,7 @@
       <button class="tab-btn active" data-tab="driveTab">📁 My Drive</button>
       <button class="tab-btn" data-tab="sharesTab">🔗 Shared Links</button>
       <button class="tab-btn" data-tab="telegramTab">✈️ Telegram Account</button>
-      <button class="tab-btn" data-tab="vaultTab">🔒 Encryption Vault</button>
+      <button class="tab-btn" data-tab="vaultTab">🔐 Vault & 2FA</button>
       <button class="tab-btn" data-tab="backupTab">📦 Bulk Backup Export</button>
       <button class="tab-btn" data-tab="devicesTab">📱 Connect Devices & WebDAV</button>
       <button id="usersTabBtn" class="tab-btn hidden" data-tab="usersTab">👥 Family Users</button>
@@ -62,7 +62,12 @@
               <option value="size_desc">Size (Largest)</option>
             </select>
             <button id="viewModeBtn" title="Toggle List / Icon Grid">⊞ Grid</button>
+            <button id="selectAllBtn" title="Select / Clear All">☑ Select All</button>
+            <button id="bulkDeleteBtn" class="danger hidden">🗑️ Delete Selected</button>
             <button id="newFolderBtn">+ New Folder</button>
+            <label class="check-item pill" style="cursor:pointer" title="Encrypt files with AES-256-CTR before upload">
+              <input type="checkbox" id="encryptUploadToggle"> 🔒 Encrypt Upload
+            </label>
             <label class="label-btn urgent" title="Jump to front of upload queue">
               ⚡ Urgent Upload
               <input id="urgentFileInput" type="file" multiple hidden>
@@ -180,14 +185,25 @@
           </div>
           <div id="vaultManageBox" class="hidden">
             <p id="vaultStatusLine"></p>
-            <div id="vaultUnlockRow" class="field" style="max-width:360px">
+            <div id="vaultUnlockRow" class="field" style="max-width:400px">
               <label>Vault Passphrase</label>
               <input id="vaultUnlockPass" type="password">
+              <div id="vaultUnlock2faBox" class="hidden" style="margin-top:8px;padding:10px;background:var(--card);border:1px solid var(--border);border-radius:10px">
+                <div style="font-size:12px;color:var(--accent);margin-bottom:6px">2FA Verification Required</div>
+                <div style="display:flex;gap:8px;margin-bottom:8px">
+                  <select id="vaultUnlock2faMethod"></select>
+                  <button id="sendUnlockOtpBtn" type="button" class="hidden">Send OTP</button>
+                </div>
+                <input id="vaultUnlock2faCode" placeholder="Enter 6-digit 2FA code">
+              </div>
               <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
                 <button id="vaultUnlockBtn" class="primary">Unlock Vault</button>
                 <button id="vaultLockBtn" class="hidden">Lock Vault</button>
               </div>
             </div>
+            <label class="check-item" style="margin-top:10px">
+              <input type="checkbox" id="require2faUnlockChk"> 🛡️ Require 2FA Code on Every Vault Unlock
+            </label>
             <div class="field" style="max-width:420px;margin-top:16px">
               <label>Active Encryption Scope</label>
               <select id="vaultModeSelect">
@@ -220,10 +236,17 @@
                   </div>
                 </div>
 
-                <div style="margin-bottom:14px;display:flex;gap:8px;flex-wrap:wrap">
-                  <button id="enableTgOtpBtn">✈️ Enable Telegram OTP</button>
-                  <button id="disableTgOtpBtn" class="danger hidden">Disable Telegram OTP</button>
-                  <button id="disableTotpBtn" class="danger hidden">Unlink Authenticator</button>
+                <div style="margin-bottom:14px">
+                  <div id="tgOtpPhoneHint" style="font-size:12px;color:var(--muted);margin-bottom:6px">Mobile Number / Telegram OTP:</div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                    <input id="tgOtpTarget" placeholder="Linked +phone or @username (blank = Saved Messages)" style="flex:1;min-width:200px">
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button id="enableTgOtpBtn">📱 Enable Mobile / Telegram OTP</button>
+                    <button id="testTgOtpBtn" class="hidden">Send Test OTP</button>
+                    <button id="disableTgOtpBtn" class="danger hidden">Disable Telegram OTP</button>
+                    <button id="disableTotpBtn" class="danger hidden">Unlink Authenticator</button>
+                  </div>
                 </div>
 
                 <details style="margin-top:10px">
@@ -234,8 +257,9 @@
                     <div class="field"><label>SMTP Username / Email</label><input id="smtpUser" placeholder="you@gmail.com"></div>
                     <div class="field"><label>SMTP App Password</label><input id="smtpPass" type="password"></div>
                     <div class="field"><label>Send Recovery OTP To Email</label><input id="smtpTo" placeholder="recovery@example.com"></div>
-                    <div style="display:flex;gap:8px">
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
                       <button id="saveEmailOtpBtn" class="primary">Save Email OTP</button>
+                      <button id="testEmailOtpBtn" class="hidden">Send Test Email OTP</button>
                       <button id="disableEmailOtpBtn" class="danger hidden">Disable Email OTP</button>
                     </div>
                   </div>
@@ -385,6 +409,7 @@
         <strong id="previewTitle">Preview</strong>
         <div style="display:flex;gap:8px">
           <button id="previewSaveBtn">⬇️ Save to Device</button>
+          <button id="previewDelBtn" class="danger">🗑️ Delete</button>
           <button id="previewCloseBtn">✕ Close</button>
         </div>
       </div>
@@ -416,14 +441,23 @@
             <option value="720">30 Days</option>
           </select>
         </div>
-        <div class="field">
-          <label>Optional Share Password</label>
-          <input id="sharePassword" type="password" placeholder="Leave blank for open link">
+        <label class="check-item" style="margin-bottom:10px">
+          <input type="checkbox" id="shareProtectChk"> 🔒 Password-Protect This Link
+        </label>
+        <div id="sharePassWrap" class="field hidden">
+          <label>Share Link Password</label>
+          <div style="display:flex;gap:8px">
+            <input id="sharePassword" type="text" placeholder="Enter password">
+            <button id="genSharePassBtn" type="button">Random</button>
+          </div>
         </div>
         <button id="createShareBtn" class="primary" style="width:100%">Create Public Share Link</button>
         <div id="shareResultBox" class="hidden" style="margin-top:14px">
           <div class="code-pill" id="shareUrlOut"></div>
-          <button id="copyShareUrlBtn" style="margin-top:8px;width:100%">📋 Copy Public Link</button>
+          <div style="display:flex;gap:8px;margin-top:8px">
+            <button id="copyShareUrlBtn" style="flex:1">📋 Copy Link</button>
+            <button id="copyShareWithPassBtn" class="hidden" style="flex:1">🔑 Copy Link + Password</button>
+          </div>
         </div>
       </div>
     </div>

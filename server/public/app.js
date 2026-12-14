@@ -10,6 +10,8 @@ let viewMode = localStorage.getItem('tc_view') || 'list';
 let qrPollTimer = null;
 let activePreviewPath = '';
 let shareTargetPath = '';
+let lastShareCreatedPass = '';
+const selectedPaths = new Set();
 
 // Resumable priority upload queue state
 const uploadQueue = [];
@@ -170,15 +172,23 @@ async function refreshStatus() {
       $('vaultLockBtn').classList.add('hidden');
     }
     const rec = st.vault.recovery || {};
+    const phoneStr = rec.linkedPhone || st.tg.phone || '';
+    $('tgOtpPhoneHint').textContent = phoneStr
+      ? `Linked Mobile Number: ${phoneStr} (leave blank for Telegram Saved Messages on ${phoneStr})`
+      : 'Mobile Number / Telegram OTP target (blank = Saved Messages):';
+    if (rec.telegramTarget && !$('tgOtpTarget').value) $('tgOtpTarget').value = rec.telegramTarget;
+    $('require2faUnlockChk').checked = Boolean(rec.require2faOnUnlock);
     const parts = [
       rec.recoveryKeyEnabled ? 'Recovery Key: Active' : 'Recovery Key: Off',
       rec.totpEnabled ? 'Authenticator: Linked' : 'Authenticator: Off',
-      rec.telegramOtpEnabled ? 'Telegram OTP: On' : 'Telegram OTP: Off',
+      rec.telegramOtpEnabled ? `Mobile/TG OTP: ${rec.telegramTarget || phoneStr || 'On'}` : 'Mobile/TG OTP: Off',
       rec.emailOtpEnabled ? `Email OTP: ${rec.emailMasked || 'On'}` : 'Email OTP: Off',
     ];
     $('vaultRecoverySummary').textContent = parts.join(' • ');
     $('disableTotpBtn').classList.toggle('hidden', !rec.totpEnabled);
+    $('testTgOtpBtn').classList.toggle('hidden', !rec.telegramOtpEnabled);
     $('disableTgOtpBtn').classList.toggle('hidden', !rec.telegramOtpEnabled);
+    $('testEmailOtpBtn').classList.toggle('hidden', !rec.emailOtpEnabled);
     $('disableEmailOtpBtn').classList.toggle('hidden', !rec.emailOtpEnabled);
   }
 
@@ -209,8 +219,28 @@ function renderBreadcrumbs() {
   }
 }
 
+function updateBulkBtn() {
+  const b = $('bulkDeleteBtn');
+  b.classList.toggle('hidden', selectedPaths.size === 0);
+  b.textContent = `🗑️ Delete Selected (${selectedPaths.size})`;
+}
+
+async function toggleEncryptEntry(entry) {
+  const nextEnc = !entry.encrypted;
+  const label = nextEnc ? 'Encrypt' : 'Decrypt';
+  if (!confirm(`${label} "${entry.name}" on Telegram storage?`)) return;
+  try {
+    toast(`${label}ing ${entry.name}...`);
+    await api('/api/fs/set-encrypted', { method: 'POST', json: { path: entry.path, encrypt: nextEnc } });
+    toast(`${entry.name} is now ${nextEnc ? 'encrypted 🔒' : 'unencrypted'}`);
+    await loadDir(currentPath);
+  } catch (err) { toast(err.message, 5000); }
+}
+
 function renderEntries(entries) {
   currentEntries = entries;
+  selectedPaths.clear();
+  updateBulkBtn();
   const sorted = sortEntries(entries);
   const list = $('fileList');
   list.innerHTML = '';
@@ -223,9 +253,25 @@ function renderEntries(entries) {
   }
 
   for (const e of sorted) {
+    const canDel = e.path !== '/Encrypted';
     if (viewMode === 'grid') {
       const tile = document.createElement('div');
       tile.className = 'file-tile';
+
+      if (canDel) {
+        const cbRow = document.createElement('div');
+        cbRow.style.display = 'flex';
+        cbRow.style.justifyContent = 'flex-start';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.onchange = () => {
+          if (cb.checked) selectedPaths.add(e.path);
+          else selectedPaths.delete(e.path);
+          updateBulkBtn();
+        };
+        cbRow.appendChild(cb);
+        tile.appendChild(cbRow);
+      }
 
       const top = document.createElement('div');
       top.className = 'tile-top';
@@ -250,9 +296,16 @@ function renderEntries(entries) {
         bSave.title = 'Save to Device';
         bSave.onclick = () => saveFile(e.path);
         btns.appendChild(bSave);
+
+        const bEnc = document.createElement('button');
+        bEnc.textContent = e.encrypted ? '🔓' : '🔒';
+        bEnc.title = e.encrypted ? 'Decrypt file' : 'Encrypt file';
+        bEnc.onclick = () => toggleEncryptEntry(e);
+        btns.appendChild(bEnc);
       }
       const bShare = document.createElement('button');
-      bShare.textContent = '🔗 Share';
+      bShare.textContent = '🔗';
+      bShare.title = 'Share Link';
       bShare.onclick = () => openShareModal(e.path);
       btns.appendChild(bShare);
 
@@ -261,10 +314,11 @@ function renderEntries(entries) {
       bMove.onclick = () => movePrompt(e);
       btns.appendChild(bMove);
 
-      if (e.path !== '/Encrypted') {
+      if (canDel) {
         const bDel = document.createElement('button');
         bDel.className = 'danger';
-        bDel.textContent = '✕';
+        bDel.textContent = '🗑️';
+        bDel.title = 'Delete';
         bDel.onclick = () => deleteItem(e);
         btns.appendChild(bDel);
       }
@@ -278,6 +332,17 @@ function renderEntries(entries) {
 
     const main = document.createElement('div');
     main.className = 'file-main';
+    if (canDel) {
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.onclick = (ev) => ev.stopPropagation();
+      cb.onchange = () => {
+        if (cb.checked) selectedPaths.add(e.path);
+        else selectedPaths.delete(e.path);
+        updateBulkBtn();
+      };
+      main.appendChild(cb);
+    }
     main.onclick = () => (e.type === 'dir' ? loadDir(e.path) : openPreview(e));
     const iconSpan = document.createElement('span');
     iconSpan.className = 'file-icon';
@@ -303,6 +368,11 @@ function renderEntries(entries) {
       bSave.textContent = '⬇️ Save';
       bSave.onclick = () => saveFile(e.path);
       btns.appendChild(bSave);
+
+      const bEnc = document.createElement('button');
+      bEnc.textContent = e.encrypted ? '🔓 Decrypt' : '🔒 Encrypt';
+      bEnc.onclick = () => toggleEncryptEntry(e);
+      btns.appendChild(bEnc);
     }
 
     const bShare = document.createElement('button');
@@ -315,10 +385,10 @@ function renderEntries(entries) {
     bMove.onclick = () => movePrompt(e);
     btns.appendChild(bMove);
 
-    if (e.path !== '/Encrypted') {
+    if (canDel) {
       const bDel = document.createElement('button');
       bDel.className = 'danger';
-      bDel.textContent = 'Delete';
+      bDel.textContent = '🗑️ Delete';
       bDel.onclick = () => deleteItem(e);
       btns.appendChild(bDel);
     }
@@ -431,10 +501,12 @@ async function waitWhilePaused() {
 
 function enqueueFiles(files, urgent = false) {
   const baseDir = currentPath === '/' ? '' : currentPath;
+  const encrypt = Boolean($('encryptUploadToggle')?.checked);
   const jobs = [...files].map((file) => ({
     file,
     targetPath: `${baseDir}/${file.name}`,
     urgent,
+    encrypt,
   }));
   if (urgent) {
     uploadQueue.unshift(...jobs);
@@ -461,10 +533,10 @@ async function processUploadQueue() {
   const CHUNK_SIZE = 4 * 1024 * 1024;
   while (uploadQueue.length && !uploadHalted) {
     const job = uploadQueue.shift();
-    const { file, targetPath, urgent } = job;
+    const { file, targetPath, urgent, encrypt } = job;
     activeUploadId = null;
     try {
-      label.textContent = `${urgent ? '⚡ URGENT: ' : ''}${file.name} (${fmtBytes(file.size)})`;
+      label.textContent = `${urgent ? '⚡ URGENT: ' : ''}${encrypt ? '🔒 ' : ''}${file.name} (${fmtBytes(file.size)})`;
       queueMeta.textContent = `Remaining in queue: ${uploadQueue.length}`;
       pct.textContent = '0%';
       fill.style.width = '0%';
@@ -472,7 +544,7 @@ async function processUploadQueue() {
 
       const init = await api('/api/upload/init', {
         method: 'POST',
-        json: { path: targetPath, size: file.size, mtime: file.lastModified, mime: file.type },
+        json: { path: targetPath, size: file.size, mtime: file.lastModified, mime: file.type, encrypt },
       });
       activeUploadId = init.uploadId;
 
@@ -568,9 +640,13 @@ $('haltUploadBtn').onclick = async () => {
 
 async function openShareModal(path) {
   shareTargetPath = path;
+  lastShareCreatedPass = '';
   $('shareModalTitle').textContent = `Share: ${path}`;
   $('shareResultBox').classList.add('hidden');
+  $('shareProtectChk').checked = false;
+  $('sharePassWrap').classList.add('hidden');
   $('sharePassword').value = '';
+  $('copyShareWithPassBtn').classList.add('hidden');
   $('shareModal').classList.remove('hidden');
 }
 
@@ -746,29 +822,82 @@ $('previewCloseBtn').onclick = () => {
   $('previewBody').innerHTML = '';
 };
 $('previewSaveBtn').onclick = () => { if (activePreviewPath) saveFile(activePreviewPath); };
+$('previewDelBtn').onclick = async () => {
+  if (!activePreviewPath) return;
+  if (!confirm(`Delete "${activePreviewPath}" permanently?`)) return;
+  try {
+    await api(`/api/fs/item?path=${encodeURIComponent(activePreviewPath)}`, { method: 'DELETE' });
+    $('previewModal').classList.add('hidden');
+    $('previewBody').innerHTML = '';
+    toast('Deleted');
+    await Promise.all([loadDir(currentPath), refreshStatus()]);
+  } catch (err) { toast(err.message); }
+};
+
+$('selectAllBtn').onclick = () => {
+  const cbs = [...document.querySelectorAll('#fileList input[type="checkbox"]')];
+  const anyUnchecked = cbs.some((c) => !c.checked);
+  selectedPaths.clear();
+  cbs.forEach((c) => { c.checked = anyUnchecked; });
+  if (anyUnchecked) {
+    currentEntries.forEach((e) => { if (e.path !== '/Encrypted') selectedPaths.add(e.path); });
+  }
+  updateBulkBtn();
+};
+
+$('bulkDeleteBtn').onclick = async () => {
+  const list = [...selectedPaths];
+  if (!list.length) return;
+  if (!confirm(`Delete ${list.length} selected item(s) permanently?`)) return;
+  try {
+    await api('/api/fs/delete-batch', { method: 'POST', json: { paths: list } });
+    toast(`Deleted ${list.length} item(s)`);
+    await Promise.all([loadDir(currentPath), refreshStatus()]);
+  } catch (err) { toast(err.message, 5000); }
+};
 
 // Public share modal handlers
 $('shareCloseBtn').onclick = () => $('shareModal').classList.add('hidden');
 $('refreshSharesBtn').onclick = () => loadShares().catch((e) => toast(e.message));
+$('shareProtectChk').onchange = () => {
+  $('sharePassWrap').classList.toggle('hidden', !$('shareProtectChk').checked);
+};
+$('genSharePassBtn').onclick = () => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  let pw = '';
+  for (let i = 0; i < 10; i++) pw += chars[Math.floor(Math.random() * chars.length)];
+  $('sharePassword').value = pw;
+};
 $('createShareBtn').onclick = async () => {
   try {
+    const pw = $('shareProtectChk').checked ? $('sharePassword').value : '';
+    if ($('shareProtectChk').checked && !pw.trim()) {
+      return toast('Enter a share password or click Random');
+    }
     const res = await api('/api/shares', {
       method: 'POST',
       json: {
         path: shareTargetPath,
         allowDownload: $('shareMode').value === 'dl',
         expiresInHours: Number($('shareExpiry').value || 0),
-        password: $('sharePassword').value,
+        password: pw,
       },
     });
+    lastShareCreatedPass = pw;
     $('shareUrlOut').textContent = res.share.shareUrl;
     $('shareResultBox').classList.remove('hidden');
+    $('copyShareWithPassBtn').classList.toggle('hidden', !pw);
     toast('Public share link created!');
   } catch (err) { toast(err.message, 4500); }
 };
 $('copyShareUrlBtn').onclick = async () => {
   await navigator.clipboard.writeText($('shareUrlOut').textContent);
   toast('Share URL copied!');
+};
+$('copyShareWithPassBtn').onclick = async () => {
+  const txt = `Link: ${$('shareUrlOut').textContent}\nPassword: ${lastShareCreatedPass}`;
+  await navigator.clipboard.writeText(txt);
+  toast('Share URL & password copied!');
 };
 
 // Telegram handlers
@@ -901,11 +1030,65 @@ $('vaultSetupBtn').onclick = async () => {
 
 $('vaultUnlockBtn').onclick = async () => {
   try {
-    await api('/api/vault/unlock', { method: 'POST', json: { password: $('vaultUnlockPass').value } });
+    const methodSel = $('vaultUnlock2faMethod').value;
+    const codeVal = $('vaultUnlock2faCode').value.trim();
+    const res = await api('/api/vault/unlock', {
+      method: 'POST',
+      json: {
+        password: $('vaultUnlockPass').value,
+        twoFactorMethod: codeVal ? methodSel : undefined,
+        twoFactorCode: codeVal || undefined,
+      },
+    });
+    if (res.need2fa) {
+      const sel = $('vaultUnlock2faMethod');
+      sel.innerHTML = '';
+      for (const m of res.methods || []) {
+        const o = document.createElement('option');
+        o.value = m;
+        o.textContent = m === 'totp' ? 'Authenticator App' : m === 'telegram' ? 'Mobile / Telegram OTP' : 'Email OTP';
+        sel.appendChild(o);
+      }
+      const toggleSend = () => {
+        const m = sel.value;
+        $('sendUnlockOtpBtn').classList.toggle('hidden', m !== 'telegram' && m !== 'email');
+      };
+      sel.onchange = toggleSend;
+      toggleSend();
+      $('vaultUnlock2faBox').classList.remove('hidden');
+      toast('Enter your 2FA verification code to finish unlocking Vault');
+      return;
+    }
     $('vaultUnlockPass').value = '';
+    $('vaultUnlock2faCode').value = '';
+    $('vaultUnlock2faBox').classList.add('hidden');
     toast('Vault unlocked');
     await refreshStatus();
   } catch (err) { toast(err.message, 4500); }
+};
+
+$('sendUnlockOtpBtn').onclick = async () => {
+  try {
+    const r = await api('/api/vault/recovery/send-otp', {
+      method: 'POST',
+      json: { method: $('vaultUnlock2faMethod').value, purpose: 'unlock' },
+    });
+    toast(`2FA OTP sent to ${r.sentTo}!`);
+  } catch (err) { toast(err.message, 5000); }
+};
+
+$('require2faUnlockChk').onchange = async () => {
+  try {
+    await api('/api/vault/recovery/require-2fa', {
+      method: 'POST',
+      json: { enabled: $('require2faUnlockChk').checked },
+    });
+    toast($('require2faUnlockChk').checked ? '2FA required on Vault unlock!' : '2FA unlock requirement turned off');
+    await refreshStatus();
+  } catch (err) {
+    $('require2faUnlockChk').checked = !$('require2faUnlockChk').checked;
+    toast(err.message, 5000);
+  }
 };
 
 $('vaultLockBtn').onclick = async () => {
@@ -956,9 +1139,24 @@ $('confirmTotpBtn').onclick = async () => {
 
 $('enableTgOtpBtn').onclick = async () => {
   try {
-    await api('/api/vault/recovery/telegram', { method: 'POST', json: { enabled: true } });
-    toast('Telegram Saved Messages OTP enabled!');
+    await api('/api/vault/recovery/telegram', {
+      method: 'POST',
+      json: { enabled: true, target: $('tgOtpTarget').value.trim() },
+    });
+    toast('Mobile / Telegram OTP enabled!');
     await refreshStatus();
+  } catch (err) { toast(err.message, 5000); }
+};
+$('testTgOtpBtn').onclick = async () => {
+  try {
+    const r = await api('/api/vault/recovery/send-otp', { method: 'POST', json: { method: 'telegram', purpose: 'recovery' } });
+    toast(`Test OTP sent to ${r.sentTo}!`);
+  } catch (err) { toast(err.message, 5000); }
+};
+$('testEmailOtpBtn').onclick = async () => {
+  try {
+    const r = await api('/api/vault/recovery/send-otp', { method: 'POST', json: { method: 'email', purpose: 'recovery' } });
+    toast(`Test OTP emailed to ${r.sentTo}!`);
   } catch (err) { toast(err.message, 5000); }
 };
 $('disableTgOtpBtn').onclick = async () => {

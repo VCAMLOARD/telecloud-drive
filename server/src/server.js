@@ -135,7 +135,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.1.1',
+      version: '1.2.0',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -199,6 +199,7 @@ async function handleApi(req, res, u) {
         hasCredentials: storage.hasCredentials(),
         apiId: cfg.tgApiId || null,
         authorized: storage.authorized,
+        phone: storage.meInfo?.phone ? '+' + String(storage.meInfo.phone).replace(/^\+/, '') : null,
         me: storage.meInfo,
         channel: storage.channelInfo,
         quotaPausedUntil: storage.quotaPausedUntil || 0,
@@ -368,6 +369,16 @@ async function handleApi(req, res, u) {
       return sendJson(res, 404, { error: 'Encryption vault has not been set up yet.' });
     }
     const key = abrirCofre(index.meta.vault, body.password);
+    const active2fa = vaultRecovery.enabled2faMethods();
+    if (vaultRecovery.state.require2faOnUnlock && active2fa.length > 0) {
+      if (!body.twoFactorCode) {
+        return sendJson(res, 200, { ok: false, need2fa: true, unlocked: false, methods: active2fa });
+      }
+      vaultRecovery.verifySecondFactor({
+        method: body.twoFactorMethod || active2fa[0],
+        code: body.twoFactorCode,
+      });
+    }
     storage.masterKey = key;
     return sendJson(res, 200, { ok: true, keyId: idChave(key), unlocked: true });
   }
@@ -415,9 +426,13 @@ async function handleApi(req, res, u) {
     const body = await readJsonBody(req);
     return sendJson(res, 200, vaultRecovery.disableMethod(body.method));
   }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/require-2fa') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, vaultRecovery.setRequire2faOnUnlock(body));
+  }
   if (req.method === 'POST' && pathname === '/api/vault/recovery/send-otp') {
     const body = await readJsonBody(req);
-    return sendJson(res, 200, await vaultRecovery.sendOtpChallenge(body.method));
+    return sendJson(res, 200, await vaultRecovery.sendOtpChallenge(body.method, body.purpose || 'recovery'));
   }
   if (req.method === 'POST' && pathname === '/api/vault/recovery/reset') {
     const body = await readJsonBody(req);
@@ -487,6 +502,17 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, { ok: true, entry: formatEntry(index.get(norm(body.to))) });
   }
 
+  const deleteOrphanPartsImmediate = async (removedParts) => {
+    if (!removedParts || !removedParts.length) return;
+    const used = index.usedTags();
+    const toDel = [];
+    for (const pt of removedParts) {
+      if (pt.chat && !pt.dono) continue;
+      if (!used.has(`tdc:${pt.msgId}`)) toDel.push(pt.msgId);
+    }
+    if (toDel.length) await storage.deleteMessages(toDel).catch(() => {});
+  };
+
   if ((req.method === 'DELETE' && pathname === '/api/fs/item') || (req.method === 'POST' && pathname === '/api/fs/delete')) {
     let targetPath = u.searchParams.get('path');
     if (!targetPath && req.method === 'POST') {
@@ -494,12 +520,76 @@ async function handleApi(req, res, u) {
       targetPath = body.path;
     }
     const p = norm(targetPath);
-    if (keyOf(p) === '/encrypted') {
-      return sendJson(res, 403, { error: 'Root /Encrypted vault folder cannot be deleted directly.' });
+    if (p === '/' || keyOf(p) === '/encrypted') {
+      return sendJson(res, 403, { error: 'Root / or /Encrypted vault folder cannot be deleted directly.' });
     }
     const removed = index.remove(p);
-    if (removed.length) uploads._cleanupOrphans(removed);
+    await deleteOrphanPartsImmediate(removed);
     return sendJson(res, 200, { ok: true, deletedParts: removed.length });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/fs/delete-batch') {
+    const body = await readJsonBody(req);
+    const list = Array.isArray(body.paths) ? body.paths : [];
+    const allRemoved = [];
+    for (const raw of list) {
+      const p = norm(raw);
+      if (p === '/' || keyOf(p) === '/encrypted') continue;
+      try {
+        allRemoved.push(...index.remove(p));
+      } catch {}
+    }
+    await deleteOrphanPartsImmediate(allRemoved);
+    return sendJson(res, 200, { ok: true, deletedParts: allRemoved.length });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/fs/set-encrypted') {
+    const body = await readJsonBody(req);
+    const p = norm(body.path);
+    const wantEncrypt = Boolean(body.encrypt);
+    const node = index.get(p);
+    if (!node || node.type !== 'file') {
+      return sendJson(res, 404, { error: 'File not found' });
+    }
+    if (wantEncrypt && !index.meta.vault) {
+      return sendJson(res, 400, { error: 'Create an Encryption Vault passphrase first in Vault & 2FA.' });
+    }
+    if ((wantEncrypt || (node.parts || []).some((pt) => pt.cx)) && !storage.masterKey) {
+      return sendJson(res, 403, { error: 'Encryption vault is locked. Unlock vault first.' });
+    }
+    const isAlready = Boolean(node.encrypted || (node.parts || []).some((pt) => pt.cx));
+    if (isAlready === wantEncrypt) {
+      return sendJson(res, 200, { ok: true, entry: formatEntry(node) });
+    }
+    if ((node.size || 0) === 0) {
+      index.putFile(node.path, {
+        size: 0,
+        parts: [],
+        mtime: node.mtime || Date.now(),
+        mime: node.mime,
+        encrypted: wantEncrypt,
+      });
+      return sendJson(res, 200, { ok: true, entry: formatEntry(index.get(node.path)) });
+    }
+    const initRes = uploads.init({
+      targetPath: node.path,
+      size: node.size || 0,
+      mtime: node.mtime || Date.now(),
+      mime: node.mime,
+      encrypt: wantEncrypt,
+    });
+    try {
+      if ((node.size || 0) > 0) {
+        for await (const buf of storage.readFileRange(node, 0, node.size - 1)) {
+          if (buf && buf.length) await uploads.writeBuffer(initRes.uploadId, buf, null);
+        }
+      }
+      const updated = await uploads.complete(initRes.uploadId);
+      return sendJson(res, 200, { ok: true, entry: formatEntry(updated) });
+    } catch (e) {
+      await uploads.abort(initRes.uploadId).catch(() => {});
+      throw e;
+    }
   }
 
   if (req.method === 'POST' && pathname === '/api/fs/exists') {
@@ -541,6 +631,7 @@ async function handleApi(req, res, u) {
       size: body.size,
       mtime: body.mtime,
       mime: body.mime,
+      encrypt: typeof body.encrypt === 'boolean' ? body.encrypt : null,
     });
     return sendJson(res, 201, resInit);
   }

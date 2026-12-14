@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
@@ -81,6 +82,9 @@ class MainActivity : FragmentActivity() {
         val api = ApiClient(prefs)
         appLockedState.value = prefs.hasPin()
         SyncScheduler.scheduleConfigured(applicationContext)
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            sweepTempPreviewCache(applicationContext)
+        }
 
         setContent {
             MaterialTheme(colorScheme = TeleCloudColors) {
@@ -139,8 +143,14 @@ class MainActivity : FragmentActivity() {
                                     NavigationBarItem(
                                         selected = selectedTab == 2,
                                         onClick = { selectedTab = 2 },
+                                        icon = { Icon(Icons.Default.Security, contentDescription = null) },
+                                        label = { Text("Vault & 2FA") }
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 3,
+                                        onClick = { selectedTab = 3 },
                                         icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                        label = { Text("Backup & Settings") }
+                                        label = { Text("Settings") }
                                     )
                                 }
                             }
@@ -158,6 +168,7 @@ class MainActivity : FragmentActivity() {
                                         }
                                     )
                                     1 -> AutoSyncTab(prefs = prefs, onNotify = ::notify)
+                                    2 -> VaultAnd2faTab(api = api, onNotify = ::notify)
                                     else -> BackupAndSettingsTab(
                                         api = api,
                                         prefs = prefs,
@@ -176,6 +187,7 @@ class MainActivity : FragmentActivity() {
                             var targetFolder by remember { mutableStateOf("/Shared") }
                             var isUrgent by remember { mutableStateOf(true) }
                             var allowMobile by remember { mutableStateOf(true) }
+                            var encryptFiles by remember { mutableStateOf(false) }
                             var queuing by remember { mutableStateOf(false) }
 
                             AlertDialog(
@@ -189,6 +201,10 @@ class MainActivity : FragmentActivity() {
                                             label = { Text("Target Cloud Folder (e.g. /Work or /Encrypted)") },
                                             singleLine = true
                                         )
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(checked = encryptFiles, onCheckedChange = { encryptFiles = it })
+                                            Text("Encrypt with Vault before upload")
+                                        }
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Checkbox(checked = isUrgent, onCheckedChange = { isUrgent = it })
                                             Text("Urgent priority (jump ahead of queue)")
@@ -217,7 +233,8 @@ class MainActivity : FragmentActivity() {
                                                             mtime = System.currentTimeMillis(),
                                                             mime = mime,
                                                             urgent = isUrgent,
-                                                            allowMobileData = allowMobile
+                                                            allowMobileData = allowMobile,
+                                                            encrypt = if (encryptFiles) true else null
                                                         )
                                                     } catch (_: Exception) { null }
                                                 }

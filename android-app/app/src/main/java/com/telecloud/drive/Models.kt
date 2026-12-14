@@ -48,6 +48,7 @@ data class ServerStatus(
     val tgAuthorized: Boolean,
     val tgName: String,
     val tgUsername: String,
+    val tgPhone: String = "",
     val channelTitle: String,
     val vaultEnabled: Boolean,
     val vaultUnlocked: Boolean,
@@ -58,7 +59,17 @@ data class ServerStatus(
     val recoveryKeyEnabled: Boolean = false,
     val totpEnabled: Boolean = false,
     val telegramOtpEnabled: Boolean = false,
-    val emailOtpEnabled: Boolean = false
+    val telegramTarget: String = "",
+    val emailOtpEnabled: Boolean = false,
+    val emailMasked: String = "",
+    val require2faOnUnlock: Boolean = false,
+    val enabled2faMethods: List<String> = emptyList()
+)
+
+data class UnlockResult(
+    val unlocked: Boolean,
+    val need2fa: Boolean,
+    val methods: List<String>
 )
 
 data class ShareLink(
@@ -94,7 +105,8 @@ data class SyncRule(
     val syncDocs: Boolean = true,
     val syncAudio: Boolean = false,
     val syncArchives: Boolean = false,
-    val customExtensions: String = ""
+    val customExtensions: String = "",
+    val encryptUploads: Boolean = false
 ) {
     fun matchesFileName(fileName: String): Boolean {
         if (syncAllTypes) return true
@@ -140,6 +152,7 @@ data class SyncRule(
         put("syncAudio", syncAudio)
         put("syncArchives", syncArchives)
         put("customExtensions", customExtensions)
+        put("encryptUploads", encryptUploads)
     }
 
     companion object {
@@ -162,7 +175,8 @@ data class SyncRule(
             syncDocs = o.optBoolean("syncDocs", true),
             syncAudio = o.optBoolean("syncAudio", false),
             syncArchives = o.optBoolean("syncArchives", false),
-            customExtensions = o.optString("customExtensions", "")
+            customExtensions = o.optString("customExtensions", ""),
+            encryptUploads = o.optBoolean("encryptUploads", false)
         )
 
         fun listFromJson(raw: String): List<SyncRule> {

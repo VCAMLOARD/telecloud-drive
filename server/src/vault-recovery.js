@@ -245,8 +245,10 @@ class VaultRecoveryManager {
         recoveryKeyEnabled: false,
         totp: null,
         telegramOtp: false,
+        telegramTarget: '',
         emailOtp: null,
         otpVaultWrap: null,
+        require2faOnUnlock: false,
       };
     }
   }
@@ -258,16 +260,31 @@ class VaultRecoveryManager {
     fs.renameSync(tmp, this.file);
   }
 
+  enabled2faMethods() {
+    const out = [];
+    if (this.state.totp?.enabled && this.state.otpVaultWrap) out.push('totp');
+    if (this.state.telegramOtp && this.state.otpVaultWrap) out.push('telegram');
+    if (this.state.emailOtp?.enabled && this.state.otpVaultWrap) out.push('email');
+    return out;
+  }
+
   getPublicStatus() {
+    const linkedPhone = this.storage.meInfo?.phone
+      ? '+' + String(this.storage.meInfo.phone).replace(/^\+/, '')
+      : null;
     return {
       vaultConfigured: Boolean(this.index.meta.vault),
       recoveryKeyEnabled: Boolean(this.index.meta.vaultRecovery?.recoveryWrap),
       totpEnabled: Boolean(this.state.totp?.enabled && this.state.otpVaultWrap),
       telegramOtpEnabled: Boolean(this.state.telegramOtp && this.state.otpVaultWrap),
+      linkedPhone,
+      telegramTarget: this.state.telegramTarget || null,
       emailOtpEnabled: Boolean(this.state.emailOtp?.enabled && this.state.otpVaultWrap),
       emailMasked: this.state.emailOtp?.to
         ? this.state.emailOtp.to.replace(/^([^@]{1,2})[^@]*(@.*)$/, '$1***$2')
         : null,
+      require2faOnUnlock: Boolean(this.state.require2faOnUnlock),
+      enabled2faMethods: this.enabled2faMethods(),
     };
   }
 
@@ -347,17 +364,32 @@ class VaultRecoveryManager {
     return { ok: true, status: this.getPublicStatus() };
   }
 
-  setTelegramOtp({ enabled, currentPassword }) {
+  setTelegramOtp({ enabled, target = '', currentPassword }) {
     if (enabled) {
       if (!this.storage.authorized) {
-        throw Object.assign(new Error('Link Telegram storage first so TeleCloud can send Saved Messages OTPs.'), { status: 400 });
+        throw Object.assign(new Error('Link Telegram storage first so TeleCloud can send OTP messages.'), { status: 400 });
       }
       const masterKey = this._requireUnlockedOrPass(currentPassword);
       this._ensureOtpWrap(masterKey);
       this.state.telegramOtp = true;
+      this.state.telegramTarget = String(target || '').trim();
     } else {
       this.state.telegramOtp = false;
+      this.state.telegramTarget = '';
     }
+    this._save();
+    return { ok: true, status: this.getPublicStatus() };
+  }
+
+  setRequire2faOnUnlock({ enabled, currentPassword }) {
+    this._requireUnlockedOrPass(currentPassword);
+    if (enabled && this.enabled2faMethods().length === 0) {
+      throw Object.assign(
+        new Error('Enable at least one 2FA method (Authenticator, Mobile/Telegram OTP, or Email OTP) first.'),
+        { status: 400 },
+      );
+    }
+    this.state.require2faOnUnlock = Boolean(enabled);
     this._save();
     return { ok: true, status: this.getPublicStatus() };
   }
@@ -400,27 +432,74 @@ class VaultRecoveryManager {
     }
     if (!this.state.totp?.enabled && !this.state.telegramOtp && !this.state.emailOtp?.enabled) {
       this.state.otpVaultWrap = null;
+      this.state.require2faOnUnlock = false;
     }
     this._save();
     return { ok: true, status: this.getPublicStatus() };
   }
 
-  async sendOtpChallenge(method) {
+  verifySecondFactor({ method, code }) {
+    if (Date.now() < this._failures.lockedUntil) {
+      throw Object.assign(new Error('Too many failed 2FA attempts. Wait 15 minutes.'), { status: 429 });
+    }
+    try {
+      if (method === 'totp') {
+        if (!this.state.totp?.enabled || !this.state.otpVaultWrap) {
+          throw Object.assign(new Error('Authenticator TOTP is not enabled.'), { status: 400 });
+        }
+        const secret = unsealWithSecret(this.auth.config.hmacSecret, this.state.totp.secretEnc);
+        if (!verifyTotp(secret, code)) {
+          throw Object.assign(new Error('Invalid Authenticator 6-digit code.'), { status: 403 });
+        }
+      } else if (method === 'telegram' || method === 'email') {
+        const ch = this._activeChallenge;
+        if (!ch || ch.method !== method || Date.now() > ch.expiresAt) {
+          throw Object.assign(new Error('No active OTP code or OTP expired. Send a new code first.'), { status: 400 });
+        }
+        if (ch.attempts >= 5) {
+          this._activeChallenge = null;
+          throw Object.assign(new Error('OTP attempt limit exceeded. Request a new code.'), { status: 429 });
+        }
+        ch.attempts++;
+        const hash = crypto.createHash('sha256').update(`${method}:${String(code || '').trim()}`).digest('hex');
+        const ok = crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(ch.hash, 'hex'));
+        if (!ok) {
+          throw Object.assign(new Error('Incorrect OTP verification code.'), { status: 403 });
+        }
+        this._activeChallenge = null;
+      } else {
+        throw Object.assign(new Error('Unsupported 2FA verification method'), { status: 400 });
+      }
+    } catch (e) {
+      this._failures.count++;
+      if (this._failures.count >= 5) {
+        this._failures.lockedUntil = Date.now() + 15 * 60 * 1000;
+        this._failures.count = 0;
+      }
+      throw e;
+    }
+    this._failures = { count: 0, lockedUntil: 0 };
+    return true;
+  }
+
+  async sendOtpChallenge(method, purpose = 'recovery') {
     if (Date.now() < this._failures.lockedUntil) {
       throw Object.assign(new Error('Too many failed recovery attempts. Wait 15 minutes.'), { status: 429 });
     }
     const code = String(crypto.randomInt(100000, 1000000));
     const hash = crypto.createHash('sha256').update(`${method}:${code}`).digest('hex');
+    const actionLabel = purpose === 'unlock' ? 'Vault Unlock 2FA' : 'Vault Recovery';
 
     if (method === 'telegram') {
       if (!this.state.telegramOtp || !this.state.otpVaultWrap) {
-        throw Object.assign(new Error('Telegram OTP recovery is not enabled.'), { status: 400 });
+        throw Object.assign(new Error('Mobile / Telegram OTP is not enabled.'), { status: 400 });
       }
-      await this.storage.sendSelfMessage(
-        `TeleCloud Vault Recovery OTP: ${code}\nValid for 10 minutes. Ignore if you did not request a passphrase reset.`,
+      const res = await this.storage.sendOtpMessage(
+        this.state.telegramTarget || 'me',
+        `TeleCloud ${actionLabel} Code: ${code}\nValid for 10 minutes. Ignore if you did not request this.`,
       );
       this._activeChallenge = { method: 'telegram', hash, expiresAt: Date.now() + 10 * 60 * 1000, attempts: 0 };
-      return { ok: true, sentTo: 'Telegram Saved Messages' };
+      return { ok: true, sentTo: res.deliveredTo || 'Telegram Saved Messages' };
     }
 
     if (method === 'email') {
@@ -436,8 +515,8 @@ class VaultRecoveryManager {
         pass,
         from: em.from,
         to: em.to,
-        subject: 'TeleCloud Drive Vault Recovery OTP',
-        text: `Your TeleCloud Encryption Vault recovery code is: ${code}\n\nThis code expires in 10 minutes.`,
+        subject: `TeleCloud Drive ${actionLabel} Code`,
+        text: `Your TeleCloud Encryption Vault code is: ${code}\n\nThis code expires in 10 minutes.`,
       });
       this._activeChallenge = { method: 'email', hash, expiresAt: Date.now() + 10 * 60 * 1000, attempts: 0 };
       return { ok: true, sentTo: em.to };

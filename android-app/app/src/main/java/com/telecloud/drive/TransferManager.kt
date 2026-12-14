@@ -52,6 +52,7 @@ data class UploadJob(
     val mime: String?,
     val urgent: Boolean = false,
     val allowMobileData: Boolean = false,
+    val encrypt: Boolean? = null,
     val ruleId: String? = null,
     val relPath: String? = null
 )
@@ -277,6 +278,7 @@ object TransferManager {
                                     mime = doc.type,
                                     urgent = false,
                                     allowMobileData = allowMobileData,
+                                    encrypt = if (rule.encryptUploads) true else null,
                                     ruleId = rule.id,
                                     relPath = rel
                                 )
@@ -519,7 +521,7 @@ object TransferManager {
         if (haltedFlag) return
 
         val knownSize = if (job.size >= 0L) job.size else null
-        val uploadId = api.initUpload(job.targetPath, knownSize, job.mtime, job.mime)
+        val uploadId = api.initUpload(job.targetPath, knownSize, job.mtime, job.mime, job.encrypt)
         currentUploadId = uploadId
         var stream: InputStream? = null
         try {
@@ -676,5 +678,69 @@ object TransferManager {
             }
         }
         currentCall = null
+    }
+
+    suspend fun freeUpSyncedPhoneSpace(context: Context, dryRun: Boolean = true): Pair<Int, Long> {
+        val appCtx = context.applicationContext
+        val prefs = AppPrefs(appCtx)
+        if (prefs.serverUrl.isBlank() || prefs.authToken.isBlank()) return 0 to 0L
+        val rules = prefs.getSyncRules().filter { it.enabled }
+        if (rules.isEmpty()) return 0 to 0L
+
+        val api = ApiClient(prefs)
+        var count = 0
+        var freedBytes = 0L
+
+        for (rule in rules) {
+            try {
+                val rootDoc = DocumentFile.fromTreeUri(appCtx, Uri.parse(rule.treeUri)) ?: continue
+                if (!rootDoc.exists() || !rootDoc.canRead()) continue
+                val baseRemote = "/" + rule.remoteFolder.trim().trim('/')
+                val foundDocs = mutableListOf<Pair<String, DocumentFile>>()
+
+                fun scanDir(dir: DocumentFile, relPrefix: String) {
+                    for (child in dir.listFiles()) {
+                        val childName = child.name ?: continue
+                        val rel = if (relPrefix.isEmpty()) childName else "$relPrefix/$childName"
+                        if (child.isDirectory) {
+                            if (rule.includeSubfolders) scanDir(child, rel)
+                        } else if (child.isFile && rule.matchesFileName(childName) && child.length() > 0L) {
+                            foundDocs.add(rel to child)
+                        }
+                    }
+                }
+                scanDir(rootDoc, "")
+                if (foundDocs.isEmpty()) continue
+
+                val byDir = foundDocs.groupBy { (rel, _) ->
+                    val sub = rel.substringBeforeLast('/', "")
+                    if (sub.isEmpty()) baseRemote else "$baseRemote/$sub"
+                }
+                for ((remoteDir, list) in byDir) {
+                    val existsMap = try {
+                        api.checkExists(
+                            remoteDir,
+                            list.map { (rel, doc) -> (doc.name ?: rel.substringAfterLast('/')) to doc.length() }
+                        )
+                    } catch (_: Exception) {
+                        emptyMap()
+                    }
+                    for ((rel, doc) in list) {
+                        val name = doc.name ?: rel.substringAfterLast('/')
+                        if (existsMap[name] == true) {
+                            val sz = doc.length()
+                            if (dryRun) {
+                                count++
+                                freedBytes += sz
+                            } else if (doc.delete()) {
+                                count++
+                                freedBytes += sz
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return count to freedBytes
     }
 }

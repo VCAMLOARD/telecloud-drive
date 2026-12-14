@@ -1,19 +1,33 @@
-# TeleCloud Drive (v1.1.0)
+# TeleCloud Drive (v1.2.0)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
-Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **Windows 11 (`T:\` Virtual Drive)**, and **any WebDAV-compatible File Explorer** with zero local server disk bloat.
+Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **Windows 11 (`T:\` Virtual Drive)**, and **any WebDAV-compatible File Explorer** with zero local server or client disk bloat.
 
 ---
 
-## What's New in v1.1.0
-- **Live Foreground Transfer Engine (`4 MB` Resumable Chunks)**: Real-time `↑ Upload` & `↓ Download` speed indicators (`KB/s`/`MB/s`), **Pause / Resume / Halt** controls, automatic byte-offset resume across Wi-Fi ↔ Mobile Data drops, and **⚡ Urgent Priority Push** (with Mobile Data override).
-- **Scheduled Daily & Day-of-Week Backups**: Schedule backups periodically (`15m`/`1h`/`6h`), daily at a chosen time (e.g. `02:00` night), or on specific days of the week (e.g. Sunday `02:00`), alongside immediate foreground **`Sync All Now`**.
-- **Public Share Links (`/s/:token`) — View-Only or Downloadable**: Share any file or folder via link with either **View / Stream Only** (HTTP `403` blocks downloads) or **View + Download**, optional expiry (`24h`/`7d`/`30d`/`Never`), and optional password protection.
-- **Multi-User Family Workspaces**: Create isolated accounts (`sister`, etc.) on the same VM — each user gets their own login, private folders, Telegram link, Encryption Vault, WebDAV mount, and public shares.
-- **App Screen Lock (Android)**: 4–6 digit PIN + Biometric (`Fingerprint/Face`) unlock + configurable auto-lock timeout + quick Lock button.
-- **Encryption Vault Passphrase Recovery**: Link your AES-256-CTR Vault to an **Authenticator App (`TOTP` RFC 6238)**, **Telegram Saved Messages OTP**, optional **SMTPS Email OTP**, or a **24-character Offline Recovery Key** to reset a forgotten passphrase without losing encrypted files.
-- **Selective File-Type Bulk Export & Sorting**: Export complete data or filter by **Images**, **Videos**, **Documents**, **Audio**, **Archives**, **Other**, or custom extensions; sort files by **Name**, **Date**, **Type**, or **Size** and toggle between **List** and **Icon Grid** views.
+## What's New in v1.2.0
+- **Prominent Delete & Multi-Select Bulk Delete**: Direct red Delete buttons on every file/folder row, Icon Grid card, and inside preview viewers, plus **Select All / Multi-Select Bulk Delete** (`POST /api/fs/delete-batch`) that immediately purges orphaned Telegram parts too.
+- **Encrypt Before Upload & In-Place Encrypt/Decrypt**: Toggle **`Encrypt: ON/OFF`** directly before picking/uploading files (Android toolbar, Urgent Push, Android Share sheet, Auto-Sync rules, Web toolbar, Windows `T:\` uploader), and encrypt or decrypt existing files in place via the item menu.
+- **Dedicated `Vault & 2FA` Tab + All 2FA Options**: Manage your Zero-Knowledge Vault and 2-Factor Authentication in one place:
+  - **Authenticator App (`TOTP` RFC 6238)** with rendered QR code + 1-tap `Open Authenticator App` + manual Base32 secret.
+  - **Mobile Number / Telegram OTP** (shows your linked `+phone` and lets you send 6-digit OTPs to Saved Messages, another `+phone` contact, or `@username`).
+  - **Email OTP (SMTPS / STARTTLS)** directly configurable from both Web & Android.
+  - **24-Character Offline Recovery Key**.
+  - Optional **`Require 2FA Code on Vault Unlock`** switch for 2-step Vault protection.
+- **Password-Protected Public Link Sharing**: Explicit **`Password-Protect This Link`** switch in the Share dialog with **Random** password generator, **Show/Hide**, **Copy Link**, and **Copy Link + Password**.
+- **Temp-Memory Cleanup & `Free Up Phone Space`**:
+  - Streaming `4 MB` chunked uploads never copy full files into temporary storage.
+  - Android sweeps stray PDF viewer caches on launch + adds **Clear App Temp Cache** in Settings and Google-Photos-style verified **Free Up Phone Space** in Auto-Sync.
+  - Windows `T:\` app adds **`Auto-clear local temp cache`** on upload completion & unmount.
+
+## Previous Highlights (v1.1.0 – v1.1.1)
+- **Live Foreground Transfer Engine (`4 MB` Resumable Chunks)**: Real-time `↑ Upload` & `↓ Download` speed indicators (`KB/s`/`MB/s`), **Pause / Resume / Halt**, automatic byte-offset resume across Wi-Fi ↔ Mobile Data drops, per-DC GramJS mutex, and **⚡ Urgent Priority Push** (with Mobile Data override).
+- **Scheduled Daily & Day-of-Week Backups**: Schedule backups periodically (`15m`/`1h`/`6h`), daily at a chosen time, or on specific days of the week (e.g. Sunday `02:00`), alongside immediate foreground **`Sync All Now`**.
+- **Public Share Links (`/s/:token`) — View-Only or Downloadable**: View/Stream Only (`HTTP 403` blocks downloads) or View + Download, optional expiry (`24h`/`7d`/`30d`/`Never`), and optional password protection.
+- **Multi-User Family Workspaces**: Create isolated accounts on the same VM with private folders, Telegram link, Encryption Vault, WebDAV mount, and public shares.
+- **App Screen Lock (Android)**: 4–6 digit PIN + Biometric (`Fingerprint/Face`) unlock + configurable auto-lock timeout.
+- **Selective File-Type Bulk Export & Sorting**: Export complete data or filter by **Images**, **Videos**, **Documents**, **Audio**, **Archives**, **Other**, or custom extensions; sort files by **Name**, **Date**, **Type**, or **Size** and toggle **List / Icon Grid** views.
 
 ---
 
@@ -22,12 +36,12 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 - **Zero-Download Direct Open & Streaming**:
   - **Video & Audio**: HTTP `Range` byte-seeking (`Media3 ExoPlayer` on Android/TV, HTML5 player on Web).
   - **Images**: Streaming viewer with pinch-to-zoom.
-  - **PDF**: Native `PdfRenderer` temp-cache viewer (auto-deleted on close).
+  - **PDF**: Native `PdfRenderer` temp-cache viewer (auto-deleted on close & swept on startup).
   - **Word (`.docx`) & Excel (`.xlsx`, `.xls`, `.csv`) & Text**: Rendered server-side in memory as clean HTML reader pages.
 - **Zero-Knowledge Encryption Vault (`AES-256-CTR`)**:
-  - Encrypts `/Encrypted` (`vault` mode) or all new uploads (`full` mode) with `scrypt` + `AES-256-GCM` key wrapping and random Telegram filenames, while still supporting instant video seeking.
+  - Encrypts `/Encrypted` (`vault` mode), every upload (`full` mode), or individual files tagged `Encrypt: ON` with `scrypt` + `AES-256-GCM` key wrapping and random Telegram filenames, while still supporting instant video seeking.
 - **Windows 11 Virtual Drive (`T:\`)**:
-  - Mounts `/webdav/` as a native Windows File Explorer drive via `WinFsp` + `rclone` with smart LRU local caching + built-in `4 MB` resumable chunked uploader with Pause/Resume/Halt.
+  - Mounts `/webdav/` as a native Windows File Explorer drive via `WinFsp` + `rclone` with smart LRU local caching + built-in `4 MB` resumable chunked uploader with Pause/Resume/Halt, pre-upload encryption toggle, and auto-purge temp cache.
 - **Standard RFC 4918 WebDAV (`/webdav/`)**:
   - Works out of the box with CX File Explorer, Solid Explorer, Material Files, Kodi, VLC, macOS Finder, Windows 11, and Linux — isolating each family user's drive by their Basic Auth username.
 

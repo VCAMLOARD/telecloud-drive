@@ -833,6 +833,46 @@ class TelegramStorage {
     return this.client.sendMessage('me', { message: String(text) });
   }
 
+  async sendOtpMessage(target, text) {
+    if (!this.client) throw new Error('Telegram client is not initialized.');
+    await this.connect();
+    if (!this.authorized) throw new Error('Telegram account is not authorized yet.');
+    const t = String(target || '').trim();
+    const myDigits = String(this.meInfo?.phone || '').replace(/\D/g, '');
+    const tDigits = t.replace(/\D/g, '');
+    if (!t || t.toLowerCase() === 'me' || (myDigits && tDigits === myDigits)) {
+      await this.sendSelfMessage(text);
+      return { deliveredTo: myDigits ? `Saved Messages (+${myDigits})` : 'Telegram Saved Messages' };
+    }
+    if (t.startsWith('@')) {
+      await this.client.sendMessage(t, { message: String(text) });
+      return { deliveredTo: t };
+    }
+    if (/^\+?\d{7,15}$/.test(t)) {
+      const normalized = t.startsWith('+') ? t : `+${t}`;
+      try {
+        const imported = await this.client.invoke(new Api.contacts.ImportContacts({
+          contacts: [new Api.InputPhoneContact({
+            clientId: bigInt(Date.now()),
+            phone: normalized,
+            firstName: 'TeleCloud',
+            lastName: 'OTP',
+          })],
+        }));
+        if (imported.users && imported.users.length) {
+          await this.client.sendMessage(imported.users[0], { message: String(text) });
+          return { deliveredTo: normalized };
+        }
+      } catch (e) {
+        this.log('Contact OTP send fallback to Saved Messages:', e.message);
+      }
+      await this.sendSelfMessage(`[OTP for ${normalized}]\n${text}`);
+      return { deliveredTo: 'Saved Messages (fallback)' };
+    }
+    await this.sendSelfMessage(text);
+    return { deliveredTo: 'Telegram Saved Messages' };
+  }
+
   async disconnect() {
     this.cancelQrLogin();
     try {

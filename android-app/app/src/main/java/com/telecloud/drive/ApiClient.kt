@@ -101,6 +101,10 @@ class ApiClient(private val prefs: AppPrefs) {
         val vault = o.getJSONObject("vault")
         val rec = vault.optJSONObject("recovery")
         val stats = o.getJSONObject("stats")
+        val methodsArr = rec?.optJSONArray("enabled2faMethods")
+        val methodsList = if (methodsArr != null) {
+            (0 until methodsArr.length()).mapNotNull { methodsArr.optString(it).takeIf { s -> s.isNotBlank() } }
+        } else emptyList()
         return ServerStatus(
             username = o.optString("username", "admin"),
             role = o.optString("role", "user"),
@@ -108,6 +112,7 @@ class ApiClient(private val prefs: AppPrefs) {
             tgAuthorized = tg.optBoolean("authorized", false),
             tgName = me?.optString("name", "") ?: "",
             tgUsername = me?.optString("username", "") ?: "",
+            tgPhone = tg.optString("phone", ""),
             channelTitle = ch?.optString("title", "TeleCloud Drive") ?: "TeleCloud Drive",
             vaultEnabled = vault.optBoolean("enabled", false),
             vaultUnlocked = vault.optBoolean("unlocked", false),
@@ -118,7 +123,11 @@ class ApiClient(private val prefs: AppPrefs) {
             recoveryKeyEnabled = rec?.optBoolean("recoveryKeyEnabled", false) ?: false,
             totpEnabled = rec?.optBoolean("totpEnabled", false) ?: false,
             telegramOtpEnabled = rec?.optBoolean("telegramOtpEnabled", false) ?: false,
-            emailOtpEnabled = rec?.optBoolean("emailOtpEnabled", false) ?: false
+            telegramTarget = rec?.optString("telegramTarget", "") ?: "",
+            emailOtpEnabled = rec?.optBoolean("emailOtpEnabled", false) ?: false,
+            emailMasked = rec?.optString("emailMasked", "") ?: "",
+            require2faOnUnlock = rec?.optBoolean("require2faOnUnlock", false) ?: false,
+            enabled2faMethods = methodsList
         )
     }
 
@@ -158,6 +167,16 @@ class ApiClient(private val prefs: AppPrefs) {
         authDelete("/api/fs/item?path=${enc(path)}")
     }
 
+    fun deleteBatch(paths: List<String>) {
+        val arr = JSONArray()
+        paths.forEach { arr.put(it) }
+        authPost("/api/fs/delete-batch", JSONObject().put("paths", arr))
+    }
+
+    fun setFileEncrypted(path: String, encrypt: Boolean) {
+        authPost("/api/fs/set-encrypted", JSONObject().put("path", path).put("encrypt", encrypt))
+    }
+
     fun checkExists(dir: String, files: List<Pair<String, Long>>): Map<String, Boolean> {
         val arr = JSONArray()
         files.forEach { (n, s) ->
@@ -184,12 +203,13 @@ class ApiClient(private val prefs: AppPrefs) {
     }
 
     // ---------- Resumable 4 MB Chunked Upload API ----------
-    fun initUpload(targetPath: String, size: Long?, mtime: Long, mime: String?): String {
+    fun initUpload(targetPath: String, size: Long?, mtime: Long, mime: String?, encrypt: Boolean? = null): String {
         val initPayload = JSONObject()
             .put("path", targetPath)
             .put("mtime", mtime)
         if (size != null && size >= 0L) initPayload.put("size", size)
         if (!mime.isNullOrBlank()) initPayload.put("mime", mime)
+        if (encrypt != null) initPayload.put("encrypt", encrypt)
         return authPost("/api/upload/init", initPayload).getString("uploadId")
     }
 
@@ -385,8 +405,22 @@ class ApiClient(private val prefs: AppPrefs) {
         authPost("/api/vault/setup", JSONObject().put("password", password).put("mode", mode))
     }
 
-    fun unlockVault(password: String) {
-        authPost("/api/vault/unlock", JSONObject().put("password", password))
+    fun unlockVault(
+        password: String,
+        twoFactorMethod: String? = null,
+        twoFactorCode: String? = null
+    ): UnlockResult {
+        val payload = JSONObject().put("password", password)
+        if (!twoFactorMethod.isNullOrBlank()) payload.put("twoFactorMethod", twoFactorMethod)
+        if (!twoFactorCode.isNullOrBlank()) payload.put("twoFactorCode", twoFactorCode.trim())
+        val o = authPost("/api/vault/unlock", payload)
+        val arr = o.optJSONArray("methods")
+        val methods = if (arr != null) (0 until arr.length()).map { arr.getString(it) } else emptyList()
+        return UnlockResult(
+            unlocked = o.optBoolean("unlocked", false),
+            need2fa = o.optBoolean("need2fa", false),
+            methods = methods
+        )
     }
 
     fun lockVault() {
@@ -400,25 +434,55 @@ class ApiClient(private val prefs: AppPrefs) {
     fun generateVaultRecoveryKey(): String =
         authPost("/api/vault/recovery/key", JSONObject()).getString("recoveryKey")
 
-    fun initVaultTotp(): Pair<String, String> {
+    fun initVaultTotp(): Triple<String, String, String> {
         val o = authPost("/api/vault/recovery/totp/init", JSONObject())
-        return o.getString("secret") to o.getString("otpauthUrl")
+        return Triple(o.getString("secret"), o.getString("otpauthUrl"), o.optString("qrDataUrl", ""))
     }
 
     fun confirmVaultTotp(code: String) {
         authPost("/api/vault/recovery/totp/confirm", JSONObject().put("code", code.trim()))
     }
 
-    fun setVaultTelegramOtp(enabled: Boolean) {
-        authPost("/api/vault/recovery/telegram", JSONObject().put("enabled", enabled))
+    fun setVaultTelegramOtp(enabled: Boolean, target: String = "") {
+        authPost(
+            "/api/vault/recovery/telegram",
+            JSONObject().put("enabled", enabled).put("target", target.trim())
+        )
+    }
+
+    fun setVaultEmailOtp(
+        enabled: Boolean,
+        smtpHost: String = "",
+        smtpPort: Int = 465,
+        smtpUser: String = "",
+        smtpPass: String = "",
+        to: String = ""
+    ) {
+        authPost(
+            "/api/vault/recovery/email",
+            JSONObject()
+                .put("enabled", enabled)
+                .put("smtpHost", smtpHost.trim())
+                .put("smtpPort", smtpPort)
+                .put("smtpUser", smtpUser.trim())
+                .put("smtpPass", smtpPass)
+                .put("to", to.trim())
+        )
+    }
+
+    fun setVaultRequire2fa(enabled: Boolean) {
+        authPost("/api/vault/recovery/require-2fa", JSONObject().put("enabled", enabled))
     }
 
     fun disableVaultRecoveryMethod(method: String) {
         authPost("/api/vault/recovery/disable", JSONObject().put("method", method))
     }
 
-    fun sendVaultRecoveryOtp(method: String): String =
-        authPost("/api/vault/recovery/send-otp", JSONObject().put("method", method)).optString("sentTo", method)
+    fun sendVaultRecoveryOtp(method: String, purpose: String = "recovery"): String =
+        authPost(
+            "/api/vault/recovery/send-otp",
+            JSONObject().put("method", method).put("purpose", purpose)
+        ).optString("sentTo", method)
 
     fun resetVaultPassphrase(method: String, codeOrKey: String, newPassword: String) {
         authPost(

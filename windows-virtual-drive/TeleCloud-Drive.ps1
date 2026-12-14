@@ -198,6 +198,10 @@ function Unmount-Drive {
     $script:MountProc = $null
     $lblStatus.Text = "Status: Disconnected"
     $lblStatus.ForeColor = [System.Drawing.Color]::LightGray
+    if ($chkAutoPurge.Checked -and (Test-Path $CacheDir)) {
+        Remove-Item "$CacheDir\*" -Recurse -Force -ErrorAction SilentlyContinue
+        Update-Log "Auto-purged local temp cache on unmount."
+    }
 }
 
 function Upload-LargeFiles {
@@ -240,7 +244,9 @@ function Upload-LargeFiles {
             $fi = Get-Item $localPath
             $targetPath = "$remoteDir/$($fi.Name)"
             Update-Log "Starting 4MB resumable upload: $targetPath ($([Math]::Round($fi.Length / 1MB, 2)) MB)"
-            $initBody = @{ path = $targetPath; size = $fi.Length; mtime = ([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeMilliseconds() } | ConvertTo-Json
+            $initBodyObj = @{ path = $targetPath; size = $fi.Length; mtime = ([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeMilliseconds() }
+            if ($chkEncryptUpload.Checked) { $initBodyObj["encrypt"] = $true }
+            $initBody = $initBodyObj | ConvertTo-Json
             $initRes = Invoke-RestMethod -Uri "$url/api/upload/init" -Method Post -Headers @{ Authorization = "Bearer $tok" } -ContentType "application/json" -Body $initBody
             $uploadId = $initRes.uploadId
 
@@ -307,6 +313,10 @@ function Upload-LargeFiles {
 
         $lblStatus.Text = if ($script:MountProc -and -not $script:MountProc.HasExited) { "Status: Mounted on $($cmbDrive.SelectedItem)" } else { "Status: Ready" }
         if (-not $script:UploadHalted) {
+            if ($chkAutoPurge.Checked -and (Test-Path $CacheDir)) {
+                Remove-Item "$CacheDir\*" -Recurse -Force -ErrorAction SilentlyContinue
+                Update-Log "Auto-purged local temp cache."
+            }
             [System.Windows.Forms.MessageBox]::Show("Upload completed!", "TeleCloud Drive", "OK", "Information") | Out-Null
         }
     } catch {
@@ -339,7 +349,7 @@ $saved = Load-Settings
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "TeleCloud Drive - Windows 11 Virtual Drive"
-$form.Size = New-Object System.Drawing.Size(540, 620)
+$form.Size = New-Object System.Drawing.Size(540, 650)
 $form.StartPosition = "CenterScreen"
 $form.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
@@ -418,9 +428,19 @@ $btnPauseUpload.Enabled = $false
 $btnHaltUpload  = Add-Button "Halt" 422 342 83 36
 $btnHaltUpload.Enabled = $false
 
-Add-Label "Activity Log:" 20 390
+$chkEncryptUpload = New-Object System.Windows.Forms.CheckBox
+$chkEncryptUpload.Text = "Encrypt uploaded files (AES-256-CTR)"
+$chkEncryptUpload.Location = New-Object System.Drawing.Point(20, 386); $chkEncryptUpload.AutoSize = $true
+$form.Controls.Add($chkEncryptUpload)
+
+$chkAutoPurge = New-Object System.Windows.Forms.CheckBox
+$chkAutoPurge.Text = "Auto-clear local temp cache"
+$chkAutoPurge.Location = New-Object System.Drawing.Point(290, 386); $chkAutoPurge.AutoSize = $true
+$form.Controls.Add($chkAutoPurge)
+
+Add-Label "Activity Log:" 20 416
 $txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Location = New-Object System.Drawing.Point(20, 412); $txtLog.Size = New-Object System.Drawing.Size(485, 155)
+$txtLog.Location = New-Object System.Drawing.Point(20, 438); $txtLog.Size = New-Object System.Drawing.Size(485, 160)
 $txtLog.Multiline = $true; $txtLog.ReadOnly = $true; $txtLog.ScrollBars = "Vertical"
 $txtLog.BackColor = [System.Drawing.Color]::FromArgb(2, 6, 23); $txtLog.ForeColor = [System.Drawing.Color]::LightGray
 $form.Controls.Add($txtLog)

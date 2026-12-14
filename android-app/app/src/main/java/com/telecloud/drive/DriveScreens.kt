@@ -37,13 +37,15 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
@@ -55,6 +57,8 @@ import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -92,6 +96,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -99,6 +104,7 @@ import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -128,6 +134,12 @@ fun queryFileMeta(context: Context, uri: Uri): Triple<String, Long, String?> {
     }
     val mime = context.contentResolver.getType(uri)
     return Triple(name, size, mime)
+}
+
+private fun randomSharePassword(len: Int = 10): String {
+    val chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+    val rnd = SecureRandom()
+    return buildString(len) { repeat(len) { append(chars[rnd.nextInt(chars.length)]) } }
 }
 
 private fun sortEntriesList(entries: List<DriveEntry>, sortMode: String): List<DriveEntry> {
@@ -248,9 +260,13 @@ fun DriveExplorerTab(
 
     var currentPath by remember { mutableStateOf("/") }
     var entries by remember { mutableStateOf<List<DriveEntry>>(emptyList()) }
+    var serverStatus by remember { mutableStateOf<ServerStatus?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var sortMode by remember { mutableStateOf(prefs.sortMode) }
     var gridView by remember { mutableStateOf(prefs.gridView) }
+    var encryptOnUpload by remember { mutableStateOf(false) }
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf(setOf<String>()) }
     var showSortMenu by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
 
@@ -259,7 +275,9 @@ fun DriveExplorerTab(
 
     var showUrgentPrompt by remember { mutableStateOf(false) }
     var urgentAllowMobile by remember { mutableStateOf(true) }
+    var urgentEncrypt by remember { mutableStateOf(false) }
 
+    var confirmDeletePaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var activeActionEntry by remember { mutableStateOf<DriveEntry?>(null) }
     var moveEntry by remember { mutableStateOf<DriveEntry?>(null) }
     var moveDestPath by remember { mutableStateOf("") }
@@ -273,12 +291,15 @@ fun DriveExplorerTab(
         scope.launch {
             loading = true
             try {
-                val res = withContext(Dispatchers.IO) {
-                    if (searchQuery.isNotBlank()) api.search(searchQuery, path)
-                    else api.list(path)
+                val (res, st) = withContext(Dispatchers.IO) {
+                    val listRes = if (searchQuery.isNotBlank()) api.search(searchQuery, path) else api.list(path)
+                    val stRes = try { api.getStatus() } catch (_: Exception) { null }
+                    listRes to stRes
                 }
                 entries = res
+                if (st != null) serverStatus = st
                 currentPath = path
+                selectedPaths = emptySet()
             } catch (e: Exception) {
                 if (e.message?.contains("401") == true) onUnauthorized()
                 onNotify(e.message ?: "Failed to load folder")
@@ -295,31 +316,33 @@ fun DriveExplorerTab(
 
     val normalFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val encFlag = if (encryptOnUpload) true else null
         scope.launch {
             val jobs = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
                     try {
                         val (name, size, mime) = queryFileMeta(context, uri)
                         val target = if (currentPath == "/") "/$name" else "$currentPath/$name"
-                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = false, allowMobileData = true)
+                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = false, allowMobileData = true, encrypt = encFlag)
                     } catch (_: Exception) { null }
                 }
             }
             TransferManager.enqueueUploads(context, jobs, urgent = false, allowMobileData = true)
-            onNotify("Queued ${jobs.size} file(s)")
+            onNotify("Queued ${jobs.size} file(s)" + if (encFlag == true) " (Encrypted 🔒)" else "")
         }
     }
 
     val urgentFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         val allowMob = urgentAllowMobile
+        val encFlag = if (urgentEncrypt) true else null
         scope.launch {
             val jobs = withContext(Dispatchers.IO) {
                 uris.mapNotNull { uri ->
                     try {
                         val (name, size, mime) = queryFileMeta(context, uri)
                         val target = if (currentPath == "/") "/$name" else "$currentPath/$name"
-                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = true, allowMobileData = allowMob)
+                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = true, allowMobileData = allowMob, encrypt = encFlag)
                     } catch (_: Exception) { null }
                 }
             }
@@ -359,23 +382,13 @@ fun DriveExplorerTab(
                     ).forEach { (key, label) ->
                         DropdownMenuItem(
                             text = { Text((if (sortMode == key) "✓ " else "") + label) },
-                            onClick = {
-                                sortMode = key
-                                prefs.sortMode = key
-                                showSortMenu = false
-                            }
+                            onClick = { sortMode = key; prefs.sortMode = key; showSortMenu = false }
                         )
                     }
                 }
             }
-            IconButton(onClick = {
-                gridView = !gridView
-                prefs.gridView = gridView
-            }) {
-                Icon(
-                    if (gridView) Icons.Default.ViewAgenda else Icons.Default.GridView,
-                    contentDescription = "Toggle Grid/List"
-                )
+            IconButton(onClick = { gridView = !gridView; prefs.gridView = gridView }) {
+                Icon(if (gridView) Icons.Default.ViewAgenda else Icons.Default.GridView, contentDescription = "Toggle View")
             }
             if (prefs.hasPin()) {
                 IconButton(onClick = onLockNow) {
@@ -391,30 +404,65 @@ fun DriveExplorerTab(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Button(onClick = { normalFilePicker.launch(arrayOf("*/*")) }) {
+            Button(onClick = {
+                if (encryptOnUpload && serverStatus?.vaultUnlocked != true) {
+                    onNotify("Unlock your Vault in Vault & 2FA tab first to upload encrypted files")
+                    return@Button
+                }
+                normalFilePicker.launch(arrayOf("*/*"))
+            }) {
                 Icon(Icons.Default.CloudUpload, contentDescription = null)
                 Spacer(Modifier.width(4.dp))
-                Text("Upload")
+                Text(if (encryptOnUpload) "Upload 🔒" else "Upload")
             }
+            FilterChip(
+                selected = encryptOnUpload,
+                onClick = {
+                    val next = !encryptOnUpload
+                    if (next && serverStatus?.vaultUnlocked != true) {
+                        onNotify("Unlock Vault in the Vault & 2FA tab first to enable Encryption")
+                    } else {
+                        encryptOnUpload = next
+                    }
+                },
+                leadingIcon = { Icon(if (encryptOnUpload) Icons.Default.Lock else Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text(if (encryptOnUpload) "Encrypt: ON" else "Encrypt: OFF") }
+            )
             OutlinedButton(
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFBBF24)),
-                onClick = { showUrgentPrompt = true }
+                onClick = { urgentEncrypt = encryptOnUpload; showUrgentPrompt = true }
             ) {
                 Icon(Icons.Default.Bolt, contentDescription = null)
                 Spacer(Modifier.width(2.dp))
-                Text("Urgent Push")
+                Text("Urgent")
             }
             OutlinedButton(onClick = { showNewFolder = true }) {
                 Icon(Icons.Default.CreateNewFolder, contentDescription = null)
                 Spacer(Modifier.width(4.dp))
                 Text("Folder")
             }
+            FilterChip(
+                selected = selectMode,
+                onClick = {
+                    selectMode = !selectMode
+                    if (!selectMode) selectedPaths = emptySet()
+                },
+                label = { Text(if (selectMode) "Cancel Select" else "Select") }
+            )
+            if (selectedPaths.isNotEmpty()) {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                    onClick = { confirmDeletePaths = selectedPaths.toList() }
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Delete (${selectedPaths.size})")
+                }
+            }
             OutlinedButton(onClick = {
                 showSharesManager = true
                 scope.launch {
-                    try {
-                        activeShares = withContext(Dispatchers.IO) { api.listShares() }
-                    } catch (_: Exception) {}
+                    try { activeShares = withContext(Dispatchers.IO) { api.listShares() } } catch (_: Exception) {}
                 }
             }) {
                 Icon(Icons.Default.Share, contentDescription = null)
@@ -436,28 +484,29 @@ fun DriveExplorerTab(
             IconButton(onClick = { reload(currentPath) }) {
                 Icon(Icons.Default.Refresh, contentDescription = "Refresh")
             }
-            FilterChip(
-                selected = currentPath == "/",
-                onClick = { searchQuery = ""; reload("/") },
-                label = { Text("Root") }
-            )
+            FilterChip(selected = currentPath == "/", onClick = { searchQuery = ""; reload("/") }, label = { Text("Root") })
             val segs = if (currentPath == "/") emptyList() else currentPath.trim('/').split('/')
             var acc = ""
             segs.forEach { seg ->
                 acc += "/$seg"
                 val dest = acc
-                FilterChip(
-                    selected = currentPath == dest,
-                    onClick = { searchQuery = ""; reload(dest) },
-                    label = { Text(seg) }
-                )
+                FilterChip(selected = currentPath == dest, onClick = { searchQuery = ""; reload(dest) }, label = { Text(seg) })
             }
         }
 
         if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
         LiveTransferBanner()
 
+        fun toggleSelect(entry: DriveEntry) {
+            if (entry.path == "/Encrypted") return
+            selectedPaths = if (entry.path in selectedPaths) selectedPaths - entry.path else selectedPaths + entry.path
+        }
+
         fun onEntryClick(entry: DriveEntry) {
+            if (selectMode) {
+                toggleSelect(entry)
+                return
+            }
             if (entry.isDir) {
                 searchQuery = ""
                 reload(entry.path)
@@ -466,9 +515,7 @@ fun DriveExplorerTab(
                     try {
                         val signed = withContext(Dispatchers.IO) { api.signUrls(entry.path) }
                         viewerData = entry to signed
-                    } catch (e: Exception) {
-                        onNotify(e.message ?: "Failed to open")
-                    }
+                    } catch (e: Exception) { onNotify(e.message ?: "Failed to open") }
                 }
             }
         }
@@ -479,15 +526,13 @@ fun DriveExplorerTab(
                     val signed = withContext(Dispatchers.IO) { api.signUrls(entry.path) }
                     TransferManager.enqueueDownload(context, signed.downloadUrl, entry.name, "TeleCloud", entry.mime, entry.size)
                     onNotify("Downloading ${entry.name}...")
-                } catch (e: Exception) {
-                    onNotify("Save failed: ${e.message}")
-                }
+                } catch (e: Exception) { onNotify("Save failed: ${e.message}") }
             }
         }
 
         if (gridView) {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(148.dp),
+                columns = GridCells.Adaptive(152.dp),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -502,11 +547,14 @@ fun DriveExplorerTab(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            if (selectMode && entry.path != "/Encrypted") {
+                                Checkbox(checked = entry.path in selectedPaths, onCheckedChange = { toggleSelect(entry) })
+                            }
                             Icon(
                                 iconForEntry(entry),
                                 contentDescription = null,
                                 tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8),
-                                modifier = Modifier.size(38.dp)
+                                modifier = Modifier.size(36.dp)
                             )
                             Text(
                                 entry.name + if (entry.encrypted) " 🔒" else "",
@@ -524,8 +572,13 @@ fun DriveExplorerTab(
                                 IconButton(onClick = { shareEntry = entry }) {
                                     Icon(Icons.Default.Share, contentDescription = "Share")
                                 }
+                                if (entry.path != "/Encrypted") {
+                                    IconButton(onClick = { confirmDeletePaths = listOf(entry.path) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFCA5A5))
+                                    }
+                                }
                                 IconButton(onClick = { activeActionEntry = entry }) {
-                                    Icon(Icons.Default.DriveFileMove, contentDescription = "More")
+                                    Icon(Icons.Default.MoreVert, contentDescription = "More")
                                 }
                             }
                         }
@@ -543,15 +596,18 @@ fun DriveExplorerTab(
                         colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (selectMode && entry.path != "/Encrypted") {
+                                Checkbox(checked = entry.path in selectedPaths, onCheckedChange = { toggleSelect(entry) })
+                            }
                             Icon(
                                 iconForEntry(entry),
                                 contentDescription = null,
                                 tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8)
                             )
-                            Spacer(Modifier.width(12.dp))
+                            Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = entry.name + if (entry.encrypted) " 🔒" else "",
@@ -573,13 +629,54 @@ fun DriveExplorerTab(
                             IconButton(onClick = { shareEntry = entry }) {
                                 Icon(Icons.Default.Share, contentDescription = "Share")
                             }
+                            if (entry.path != "/Encrypted") {
+                                IconButton(onClick = { confirmDeletePaths = listOf(entry.path) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFCA5A5))
+                                }
+                            }
                             IconButton(onClick = { activeActionEntry = entry }) {
-                                Icon(Icons.Default.DriveFileMove, contentDescription = "Actions")
+                                Icon(Icons.Default.MoreVert, contentDescription = "More")
                             }
                         }
                     }
                 }
             }
+        }
+
+        if (confirmDeletePaths.isNotEmpty()) {
+            val count = confirmDeletePaths.size
+            AlertDialog(
+                onDismissRequest = { confirmDeletePaths = emptyList() },
+                title = { Text(if (count == 1) "Delete Item?" else "Delete $count Items?") },
+                text = {
+                    Text(
+                        if (count == 1) "Permanently delete \"${confirmDeletePaths.first()}\" from TeleCloud Drive and Telegram?"
+                        else "Permanently delete $count selected items from TeleCloud Drive and Telegram?"
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        onClick = {
+                            val targets = confirmDeletePaths
+                            confirmDeletePaths = emptyList()
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        if (targets.size == 1) api.delete(targets.first())
+                                        else api.deleteBatch(targets)
+                                    }
+                                    selectMode = false
+                                    selectedPaths = emptySet()
+                                    onNotify("Deleted ${targets.size} item(s)")
+                                    reload(currentPath)
+                                } catch (e: Exception) { onNotify(e.message ?: "Delete failed") }
+                            }
+                        }
+                    ) { Text("Delete") }
+                },
+                dismissButton = { TextButton(onClick = { confirmDeletePaths = emptyList() }) { Text("Cancel") } }
+            )
         }
 
         if (showUrgentPrompt) {
@@ -588,16 +685,25 @@ fun DriveExplorerTab(
                 title = { Text("⚡ Urgent Priority Upload") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Selected file(s) jump ahead of all queued sync items and upload to $currentPath.")
+                        Text("Selected file(s) jump ahead of queued sync items and upload to $currentPath.")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(checked = urgentEncrypt, onCheckedChange = { urgentEncrypt = it })
+                            Spacer(Modifier.width(8.dp))
+                            Text("Encrypt file(s) with Vault")
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Switch(checked = urgentAllowMobile, onCheckedChange = { urgentAllowMobile = it })
                             Spacer(Modifier.width(8.dp))
-                            Text("Allow Mobile Data (bypass Wi-Fi only)")
+                            Text("Allow Mobile Data")
                         }
                     }
                 },
                 confirmButton = {
                     Button(onClick = {
+                        if (urgentEncrypt && serverStatus?.vaultUnlocked != true) {
+                            onNotify("Unlock Vault in Vault & 2FA tab first")
+                            return@Button
+                        }
                         showUrgentPrompt = false
                         urgentFilePicker.launch(arrayOf("*/*"))
                     }) { Text("Pick File(s)") }
@@ -626,9 +732,7 @@ fun DriveExplorerTab(
                             scope.launch {
                                 try {
                                     withContext(Dispatchers.IO) { api.mkdir(dest) }
-                                    newFolderName = ""
-                                    showNewFolder = false
-                                    reload(currentPath)
+                                    newFolderName = ""; showNewFolder = false; reload(currentPath)
                                 } catch (e: Exception) { onNotify(e.message ?: "Failed") }
                             }
                         }
@@ -654,11 +758,24 @@ fun DriveExplorerTab(
                                     } catch (e: Exception) { onNotify(e.message ?: "Error") }
                                 }
                             }) { Text("Open Directly (No Download)") }
+
+                            OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                                activeActionEntry = null
+                                val wantEnc = !entry.encrypted
+                                scope.launch {
+                                    try {
+                                        onNotify(if (wantEnc) "Encrypting ${entry.name}..." else "Decrypting ${entry.name}...")
+                                        withContext(Dispatchers.IO) { api.setFileEncrypted(entry.path, wantEnc) }
+                                        onNotify("${entry.name} is now ${if (wantEnc) "encrypted 🔒" else "unencrypted"}")
+                                        reload(currentPath)
+                                    } catch (e: Exception) { onNotify(e.message ?: "Operation failed") }
+                                }
+                            }) { Text(if (entry.encrypted) "🔓 Decrypt This File" else "🔒 Encrypt This File") }
                         }
                         OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
                             activeActionEntry = null
                             shareEntry = entry
-                        }) { Text("Share Public Link (View-Only / Download)") }
+                        }) { Text("Share Link (Password / View-Only)") }
                         OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
                             activeActionEntry = null
                             moveDestPath = entry.path
@@ -670,15 +787,9 @@ fun DriveExplorerTab(
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
                                 onClick = {
                                     activeActionEntry = null
-                                    scope.launch {
-                                        try {
-                                            withContext(Dispatchers.IO) { api.delete(entry.path) }
-                                            onNotify("Deleted ${entry.name}")
-                                            reload(currentPath)
-                                        } catch (e: Exception) { onNotify(e.message ?: "Delete failed") }
-                                    }
+                                    confirmDeletePaths = listOf(entry.path)
                                 }
-                            ) { Text("Delete") }
+                            ) { Text("Delete Permanently") }
                         }
                     }
                 },
@@ -703,8 +814,7 @@ fun DriveExplorerTab(
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { api.move(entry.path, moveDestPath) }
-                                moveEntry = null
-                                reload(currentPath)
+                                moveEntry = null; reload(currentPath)
                             } catch (e: Exception) { onNotify(e.message ?: "Move failed") }
                         }
                     }) { Text("Apply") }
@@ -716,14 +826,16 @@ fun DriveExplorerTab(
         shareEntry?.let { entry ->
             var allowDownload by remember { mutableStateOf(false) }
             var expiryHrs by remember { mutableIntStateOf(0) }
+            var protectWithPass by remember { mutableStateOf(false) }
             var sharePass by remember { mutableStateOf("") }
+            var showSharePass by remember { mutableStateOf(false) }
             var createdUrl by remember { mutableStateOf<String?>(null) }
 
             AlertDialog(
                 onDismissRequest = { shareEntry = null },
                 title = { Text("Share ${entry.name}") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Permission:", fontWeight = FontWeight.SemiBold)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             FilterChip(selected = !allowDownload, onClick = { allowDownload = false }, label = { Text("View Only") })
@@ -735,36 +847,83 @@ fun DriveExplorerTab(
                                 FilterChip(selected = expiryHrs == h, onClick = { expiryHrs = h }, label = { Text(lbl) })
                             }
                         }
-                        OutlinedTextField(
-                            value = sharePass,
-                            onValueChange = { sharePass = it },
-                            label = { Text("Optional share password") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true
-                        )
-                        if (createdUrl != null) {
-                            Text(createdUrl!!, color = Color(0xFF38BDF8), style = MaterialTheme.typography.bodySmall)
-                            OutlinedButton(onClick = {
-                                clipboard.setText(AnnotatedString(createdUrl!!))
-                                onNotify("Public share link copied!")
-                            }) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null)
-                                Spacer(Modifier.width(4.dp))
-                                Text("Copy Link")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("🔒 Password-Protect This Link", fontWeight = FontWeight.SemiBold)
+                            Switch(checked = protectWithPass, onCheckedChange = {
+                                protectWithPass = it
+                                if (it && sharePass.isBlank()) sharePass = randomSharePassword(10)
+                            })
+                        }
+                        if (protectWithPass) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = sharePass,
+                                    onValueChange = { sharePass = it },
+                                    label = { Text("Link password") },
+                                    visualTransformation = if (showSharePass) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showSharePass = !showSharePass }) {
+                                            Icon(
+                                                if (showSharePass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                contentDescription = "Toggle visibility"
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true
+                                )
+                                OutlinedButton(onClick = { sharePass = randomSharePassword(10); showSharePass = true }) {
+                                    Text("Random")
+                                }
+                            }
+                        }
+                        createdUrl?.let { urlOut ->
+                            Text(urlOut, color = Color(0xFF38BDF8), style = MaterialTheme.typography.bodySmall)
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(onClick = {
+                                    clipboard.setText(AnnotatedString(urlOut))
+                                    onNotify("Link copied")
+                                }) {
+                                    Icon(Icons.Default.ContentCopy, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy Link")
+                                }
+                                if (protectWithPass && sharePass.isNotBlank()) {
+                                    OutlinedButton(onClick = {
+                                        clipboard.setText(AnnotatedString("Link: $urlOut\nPassword: $sharePass"))
+                                        onNotify("Link & password copied!")
+                                    }) { Text("Copy + Pass") }
+                                }
+                                OutlinedButton(onClick = {
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, if (protectWithPass && sharePass.isNotBlank()) "$urlOut\nPassword: $sharePass" else urlOut)
+                                    }
+                                    context.startActivity(Intent.createChooser(send, "Share Link"))
+                                }) { Text("Share...") }
                             }
                         }
                     }
                 },
                 confirmButton = {
                     Button(onClick = {
+                        val finalPass = if (protectWithPass) sharePass.trim() else ""
+                        if (protectWithPass && finalPass.isEmpty()) {
+                            onNotify("Enter a password or tap Random")
+                            return@Button
+                        }
                         scope.launch {
                             try {
                                 val res = withContext(Dispatchers.IO) {
-                                    api.createShare(entry.path, allowDownload, expiryHrs, sharePass)
+                                    api.createShare(entry.path, allowDownload, expiryHrs, finalPass)
                                 }
                                 createdUrl = res.shareUrl
                                 clipboard.setText(AnnotatedString(res.shareUrl))
-                                onNotify("Link created & copied!")
+                                onNotify(if (finalPass.isNotEmpty()) "Password-protected link created!" else "Public link created & copied!")
                             } catch (e: Exception) { onNotify(e.message ?: "Share failed") }
                         }
                     }) { Text("Create Link") }
@@ -791,7 +950,7 @@ fun DriveExplorerTab(
                                         Text(s.label, fontWeight = FontWeight.SemiBold)
                                         Text(
                                             (if (s.allowDownload) "View + Download" else "View Only") +
-                                                if (s.hasPassword) " • 🔒" else "",
+                                                if (s.hasPassword) " • 🔒 Password Protected" else "",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = Color(0xFF94A3B8)
                                         )
@@ -821,6 +980,18 @@ fun DriveExplorerTab(
                 entry = entry,
                 signed = signed,
                 onSaveToDevice = { triggerSave(entry) },
+                onDeleteFile = if (entry.path != "/Encrypted") {
+                    {
+                        viewerData = null
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { api.delete(entry.path) }
+                                onNotify("Deleted ${entry.name}")
+                                reload(currentPath)
+                            } catch (e: Exception) { onNotify(e.message ?: "Delete failed") }
+                        }
+                    }
+                } else null,
                 onDismiss = { viewerData = null }
             )
         }
@@ -842,6 +1013,7 @@ fun AutoSyncTab(
     onNotify: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val db = remember { SyncLedgerDb(context) }
 
     var rules by remember { mutableStateOf(prefs.getSyncRules()) }
@@ -860,11 +1032,14 @@ fun AutoSyncTab(
     }
     var syncSummary by remember { mutableStateOf(prefs.lastSyncSummary) }
 
+    var freeSpacePreview by remember { mutableStateOf<Pair<Int, Long>?>(null) }
+
     var showAddRule by remember { mutableStateOf(false) }
     var pickedTreeUri by remember { mutableStateOf("") }
     var pickedFolderName by remember { mutableStateOf("") }
     var targetRemote by remember { mutableStateOf("/PhoneBackup") }
     var incSubfolders by remember { mutableStateOf(true) }
+    var encryptRule by remember { mutableStateOf(false) }
     var fAllTypes by remember { mutableStateOf(false) }
     var fImages by remember { mutableStateOf(true) }
     var fVideos by remember { mutableStateOf(true) }
@@ -876,8 +1051,10 @@ fun AutoSyncTab(
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             try {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {}
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            } catch (_: Exception) {
+                try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+            }
             val doc = DocumentFile.fromTreeUri(context, uri)
             val label = doc?.name ?: "Folder"
             pickedTreeUri = uri.toString()
@@ -924,33 +1101,21 @@ fun AutoSyncTab(
                 Text("Backup Schedule Mode", style = MaterialTheme.typography.labelMedium, color = Color(0xFF38BDF8))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("interval" to "Periodic", "daily" to "Daily Time", "weekly" to "Specific Days").forEach { (m, lbl) ->
-                        FilterChip(
-                            selected = scheduleMode == m,
-                            onClick = { scheduleMode = m; applySchedule() },
-                            label = { Text(lbl) }
-                        )
+                        FilterChip(selected = scheduleMode == m, onClick = { scheduleMode = m; applySchedule() }, label = { Text(lbl) })
                     }
                 }
 
                 if (scheduleMode == "interval") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(15 to "15m", 60 to "1h", 360 to "6h").forEach { (m, label) ->
-                            FilterChip(
-                                selected = intervalMin == m,
-                                onClick = { intervalMin = m; applySchedule() },
-                                label = { Text(label) }
-                            )
+                            FilterChip(selected = intervalMin == m, onClick = { intervalMin = m; applySchedule() }, label = { Text(label) })
                         }
                     }
                 } else {
                     Text("Scheduled Time (24h — e.g. 02:00 night):", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         listOf(0 to "00:00", 2 to "02:00", 4 to "04:00", 12 to "12:00", 22 to "22:00", 23 to "23:00").forEach { (h, lbl) ->
-                            FilterChip(
-                                selected = schedHour == h && schedMin == 0,
-                                onClick = { schedHour = h; schedMin = 0; applySchedule() },
-                                label = { Text(lbl) }
-                            )
+                            FilterChip(selected = schedHour == h && schedMin == 0, onClick = { schedHour = h; schedMin = 0; applySchedule() }, label = { Text(lbl) })
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -959,24 +1124,14 @@ fun AutoSyncTab(
                         OutlinedButton(onClick = { schedHour = (schedHour + 1) % 24; applySchedule() }) { Text("+1h") }
                         OutlinedButton(onClick = { schedMin = (schedMin + 15) % 60; applySchedule() }) { Text("+15m") }
                     }
-
                     if (scheduleMode == "weekly") {
-                        val dayList = listOf(
-                            Calendar.SUNDAY to "Sun",
-                            Calendar.MONDAY to "Mon",
-                            Calendar.TUESDAY to "Tue",
-                            Calendar.WEDNESDAY to "Wed",
-                            Calendar.THURSDAY to "Thu",
-                            Calendar.FRIDAY to "Fri",
-                            Calendar.SATURDAY to "Sat"
-                        )
+                        val dayList = listOf(Calendar.SUNDAY to "Sun", Calendar.MONDAY to "Mon", Calendar.TUESDAY to "Tue", Calendar.WEDNESDAY to "Wed", Calendar.THURSDAY to "Thu", Calendar.FRIDAY to "Fri", Calendar.SATURDAY to "Sat")
                         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             dayList.forEach { (calDay, lbl) ->
                                 FilterChip(
                                     selected = calDay in schedDays,
                                     onClick = {
-                                        val next = if (calDay in schedDays && schedDays.size > 1) schedDays - calDay else schedDays + calDay
-                                        schedDays = next
+                                        schedDays = if (calDay in schedDays && schedDays.size > 1) schedDays - calDay else schedDays + calDay
                                         applySchedule()
                                     },
                                     label = { Text(lbl) }
@@ -1007,6 +1162,21 @@ fun AutoSyncTab(
                     OutlinedButton(onClick = { showAddRule = true }) { Text("+ Add Folder") }
                 }
 
+                if (rules.isNotEmpty()) {
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                        scope.launch {
+                            onNotify("Checking backed-up files...")
+                            val (cnt, bytes) = withContext(Dispatchers.IO) { TransferManager.freeUpSyncedPhoneSpace(context, dryRun = true) }
+                            if (cnt == 0) onNotify("No verified backed-up files eligible to free up")
+                            else freeSpacePreview = cnt to bytes
+                        }
+                    }) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Free Up Phone Space (Remove Backed-Up Local Copies)")
+                    }
+                }
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
                     TextButton(onClick = {
                         try {
@@ -1024,7 +1194,7 @@ fun AutoSyncTab(
                 Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(14.dp)) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(rule.name, fontWeight = FontWeight.Bold)
+                            Text(rule.name + if (rule.encryptUploads) " 🔒" else "", fontWeight = FontWeight.Bold)
                             Text("→ ${rule.remoteFolder}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
                             Text("Types: ${rule.summaryTypes()}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                             Text("Tracked: ${db.countForRule(rule.id)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
@@ -1042,6 +1212,24 @@ fun AutoSyncTab(
         }
     }
 
+    freeSpacePreview?.let { (cnt, bytes) ->
+        AlertDialog(
+            onDismissRequest = { freeSpacePreview = null },
+            title = { Text("Free Up Phone Space?") },
+            text = { Text("Verified $cnt local files (${formatBytes(bytes)}) exist safely on TeleCloud Drive. Delete local phone copies now to free up storage?") },
+            confirmButton = {
+                Button(colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)), onClick = {
+                    freeSpacePreview = null
+                    scope.launch {
+                        val (deleted, freed) = withContext(Dispatchers.IO) { TransferManager.freeUpSyncedPhoneSpace(context, dryRun = false) }
+                        onNotify("Freed ${formatBytes(freed)} ($deleted local files removed)")
+                    }
+                }) { Text("Free Up Space") }
+            },
+            dismissButton = { TextButton(onClick = { freeSpacePreview = null }) { Text("Cancel") } }
+        )
+    }
+
     if (showAddRule) {
         AlertDialog(
             onDismissRequest = { showAddRule = false },
@@ -1052,6 +1240,7 @@ fun AutoSyncTab(
                         Text(if (pickedFolderName.isBlank()) "1. Pick Local Phone Folder" else "Local: $pickedFolderName")
                     }
                     OutlinedTextField(value = targetRemote, onValueChange = { targetRemote = it }, label = { Text("2. Target Cloud Folder") }, singleLine = true)
+                    Row(verticalAlignment = Alignment.CenterVertically) { Switch(checked = encryptRule, onCheckedChange = { encryptRule = it }); Spacer(Modifier.width(8.dp)); Text("🔒 Encrypt synced files with Vault") }
                     Text("3. Select File Formats:", fontWeight = FontWeight.SemiBold)
                     Row(verticalAlignment = Alignment.CenterVertically) { Switch(checked = fAllTypes, onCheckedChange = { fAllTypes = it }); Spacer(Modifier.width(8.dp)); Text("Sync All File Types") }
                     if (!fAllTypes) {
@@ -1082,7 +1271,8 @@ fun AutoSyncTab(
                         syncDocs = fDocs,
                         syncAudio = fAudio,
                         syncArchives = fArchives,
-                        customExtensions = customExts
+                        customExtensions = customExts,
+                        encryptUploads = encryptRule
                     ))
                     showAddRule = false
                     pickedTreeUri = ""
@@ -1121,11 +1311,7 @@ fun BackupAndSettingsTab(
     var showPinDialog by remember { mutableStateOf(false) }
     var pinEntry by remember { mutableStateOf("") }
 
-    var vaultPass by remember { mutableStateOf("") }
-    var generatedRecoveryKey by remember { mutableStateOf<String?>(null) }
-    var totpSecret by remember { mutableStateOf<String?>(null) }
-    var totpCodeInput by remember { mutableStateOf("") }
-    var showResetVaultDialog by remember { mutableStateOf(false) }
+    var tempCacheBytes by remember { mutableLongStateOf(getTempCacheBytes(context)) }
 
     var familyUsers by remember { mutableStateOf<List<FamilyUser>>(emptyList()) }
     var newFamUser by remember { mutableStateOf("") }
@@ -1159,7 +1345,24 @@ fun BackupAndSettingsTab(
     ) {
         LiveTransferBanner()
 
-        // 1. Selective Bulk Evacuation Card
+        // 1. Storage & Temp Cache Cleanup Card
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color(0xFF38BDF8))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Device Temp Cache", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+                Text("Uploads stream directly without temp copies. Temporary PDF preview cache used: ${formatBytes(tempCacheBytes)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                Button(onClick = {
+                    val freed = sweepTempPreviewCache(context)
+                    tempCacheBytes = getTempCacheBytes(context)
+                    onNotify("Cleared ${formatBytes(freed)} temp cache")
+                }) { Text("Clear App Temp Cache") }
+            }
+        }
+
+        // 2. Selective Bulk Evacuation Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Bulk & Selective File-Type Evacuation", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -1220,7 +1423,7 @@ fun BackupAndSettingsTab(
             }
         }
 
-        // 2. App Screen Lock Card
+        // 3. App Screen Lock Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("App Screen Lock (PIN & Biometrics)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -1245,125 +1448,6 @@ fun BackupAndSettingsTab(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(0 to "Immediate", 30 to "30s", 60 to "1m", 300 to "5m").forEach { (sec, lbl) ->
                             FilterChip(selected = lockSec == sec, onClick = { lockSec = sec; prefs.autoLockTimeoutSec = sec }, label = { Text(lbl) })
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Encryption Vault + Recovery Card
-        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Zero-Knowledge AES-256-CTR Vault", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                val st = status
-                if (st != null) {
-                    Text(
-                        if (!st.vaultEnabled) "Status: Not Configured"
-                        else if (st.vaultUnlocked) "Status: Unlocked (${st.encryptionMode})"
-                        else "Status: Locked (${st.encryptionMode})",
-                        color = Color(0xFF94A3B8)
-                    )
-                    OutlinedTextField(
-                        value = vaultPass,
-                        onValueChange = { vaultPass = it },
-                        label = { Text("Vault passphrase (min 6 chars)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                        if (!st.vaultEnabled) {
-                            Button(onClick = {
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) { api.setupVault(vaultPass, "vault") }
-                                        vaultPass = ""; onNotify("Vault enabled"); loadStatus()
-                                    } catch (e: Exception) { onNotify(e.message ?: "Error") }
-                                }
-                            }) { Text("Enable Vault") }
-                        } else if (!st.vaultUnlocked) {
-                            Button(onClick = {
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) { api.unlockVault(vaultPass) }
-                                        vaultPass = ""; onNotify("Vault unlocked"); loadStatus()
-                                    } catch (e: Exception) { onNotify(e.message ?: "Wrong passphrase") }
-                                }
-                            }) { Text("Unlock") }
-                        } else {
-                            OutlinedButton(onClick = {
-                                scope.launch {
-                                    withContext(Dispatchers.IO) { api.lockVault() }
-                                    onNotify("Vault locked"); loadStatus()
-                                }
-                            }) { Text("Lock") }
-                        }
-                        if (st.vaultEnabled) {
-                            val nextMode = if (st.encryptionMode == "full") "vault" else "full"
-                            OutlinedButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) { api.setVaultMode(nextMode) }
-                                        onNotify("Mode: $nextMode"); loadStatus()
-                                    } catch (e: Exception) { onNotify(e.message ?: "Error") }
-                                }
-                            }) { Text("Switch to $nextMode") }
-                            TextButton(onClick = { showResetVaultDialog = true }) { Text("Forgot Passphrase?") }
-                        }
-                    }
-
-                    if (st.vaultEnabled && st.vaultUnlocked) {
-                        Text(
-                            "Recovery: Key=${if (st.recoveryKeyEnabled) "On" else "Off"} • Authenticator=${if (st.totpEnabled) "On" else "Off"} • Telegram OTP=${if (st.telegramOtpEnabled) "On" else "Off"}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF38BDF8)
-                        )
-                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        generatedRecoveryKey = withContext(Dispatchers.IO) { api.generateVaultRecoveryKey() }
-                                        loadStatus()
-                                    } catch (e: Exception) { onNotify(e.message ?: "Failed") }
-                                }
-                            }) { Text("Gen 24-Char Key") }
-                            OutlinedButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        val (sec, _) = withContext(Dispatchers.IO) { api.initVaultTotp() }
-                                        totpSecret = sec
-                                    } catch (e: Exception) { onNotify(e.message ?: "Failed") }
-                                }
-                            }) { Text("Link Authenticator") }
-                            OutlinedButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) { api.setVaultTelegramOtp(!st.telegramOtpEnabled) }
-                                        onNotify(if (!st.telegramOtpEnabled) "Telegram OTP enabled" else "Telegram OTP disabled")
-                                        loadStatus()
-                                    } catch (e: Exception) { onNotify(e.message ?: "Failed") }
-                                }
-                            }) { Text(if (st.telegramOtpEnabled) "Disable TG OTP" else "Enable TG OTP") }
-                        }
-                        generatedRecoveryKey?.let { keyStr ->
-                            Text("SAVE OFFLINE: $keyStr", color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
-                            OutlinedButton(onClick = {
-                                clipboard.setText(AnnotatedString(keyStr)); onNotify("Recovery Key copied")
-                            }) { Text("Copy Recovery Key") }
-                        }
-                        totpSecret?.let { sec ->
-                            Text("Add secret to Authenticator App: $sec", style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                OutlinedTextField(value = totpCodeInput, onValueChange = { totpCodeInput = it }, label = { Text("6-digit code") }, modifier = Modifier.weight(1f), singleLine = true)
-                                Button(onClick = {
-                                    scope.launch {
-                                        try {
-                                            withContext(Dispatchers.IO) { api.confirmVaultTotp(totpCodeInput) }
-                                            totpSecret = null; totpCodeInput = ""
-                                            onNotify("Authenticator linked!"); loadStatus()
-                                        } catch (e: Exception) { onNotify(e.message ?: "Invalid code") }
-                                    }
-                                }) { Text("Confirm") }
-                            }
                         }
                     }
                 }
@@ -1425,7 +1509,7 @@ fun BackupAndSettingsTab(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Secondary Telegram Storage Account", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(
-                    if (status?.tgAuthorized == true) "Connected: ${status?.tgName} (${status?.channelTitle})"
+                    if (status?.tgAuthorized == true) "Connected: ${status?.tgName} (${status?.tgPhone}) • ${status?.channelTitle}"
                     else "Not linked yet. Enter API keys from my.telegram.org.",
                     color = Color(0xFF94A3B8)
                 )
@@ -1523,51 +1607,6 @@ fun BackupAndSettingsTab(
                 }) { Text("Save PIN") }
             },
             dismissButton = { TextButton(onClick = { showPinDialog = false }) { Text("Cancel") } }
-        )
-    }
-
-    if (showResetVaultDialog) {
-        var method by remember { mutableStateOf("recovery_key") }
-        var codeOrKey by remember { mutableStateOf("") }
-        var newVaultPass by remember { mutableStateOf("") }
-
-        AlertDialog(
-            onDismissRequest = { showResetVaultDialog = false },
-            title = { Text("Reset Forgotten Vault Passphrase") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("recovery_key" to "Key", "totp" to "Authenticator", "telegram" to "Telegram", "email" to "Email").forEach { (m, lbl) ->
-                            FilterChip(selected = method == m, onClick = { method = m }, label = { Text(lbl) })
-                        }
-                    }
-                    if (method == "telegram" || method == "email") {
-                        OutlinedButton(onClick = {
-                            scope.launch {
-                                try {
-                                    val dest = withContext(Dispatchers.IO) { api.sendVaultRecoveryOtp(method) }
-                                    onNotify("OTP sent to $dest")
-                                } catch (e: Exception) { onNotify(e.message ?: "Failed") }
-                            }
-                        }) { Text("Send 6-Digit OTP") }
-                    }
-                    OutlinedTextField(value = codeOrKey, onValueChange = { codeOrKey = it }, label = { Text("Recovery Key or 6-digit Code") }, singleLine = true)
-                    OutlinedTextField(value = newVaultPass, onValueChange = { newVaultPass = it }, label = { Text("New Vault Passphrase") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { api.resetVaultPassphrase(method, codeOrKey, newVaultPass) }
-                            showResetVaultDialog = false
-                            onNotify("Vault passphrase reset & unlocked!")
-                            loadStatus()
-                        } catch (e: Exception) { onNotify(e.message ?: "Reset failed") }
-                    }
-                }) { Text("Reset & Unlock") }
-            },
-            dismissButton = { TextButton(onClick = { showResetVaultDialog = false }) { Text("Cancel") } }
         )
     }
 }

@@ -1,6 +1,7 @@
 package com.telecloud.drive
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,6 +10,9 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -59,14 +63,37 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 
+fun getTempCacheBytes(context: Context): Long {
+    return try {
+        context.cacheDir.walkBottomUp().filter { it.isFile && it.name.startsWith("preview_") }.sumOf { it.length() }
+    } catch (_: Exception) {
+        0L
+    }
+}
+
+fun sweepTempPreviewCache(context: Context): Long {
+    var freed = 0L
+    try {
+        context.cacheDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith("preview_")) {
+                val sz = f.length()
+                if (f.delete()) freed += sz
+            }
+        }
+    } catch (_: Exception) {}
+    return freed
+}
+
 @Composable
 fun ZeroDownloadViewerDialog(
     entry: DriveEntry,
     signed: SignedUrls,
     onSaveToDevice: () -> Unit,
+    onDeleteFile: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val ext = entry.ext
+    var showConfirmDelete by remember { mutableStateOf(false) }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -91,8 +118,14 @@ fun ZeroDownloadViewerDialog(
                         maxLines = 1,
                         modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(onClick = onSaveToDevice) { Text("Save") }
+                        if (onDeleteFile != null) {
+                            OutlinedButton(
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
+                                onClick = { showConfirmDelete = true }
+                            ) { Text("Delete") }
+                        }
                         Button(onClick = onDismiss) { Text("Close") }
                     }
                 }
@@ -110,6 +143,25 @@ fun ZeroDownloadViewerDialog(
                     }
                 }
             }
+        }
+        if (showConfirmDelete && onDeleteFile != null) {
+            AlertDialog(
+                onDismissRequest = { showConfirmDelete = false },
+                title = { Text("Delete File?") },
+                text = { Text("Permanently delete \"${entry.name}\" from TeleCloud Drive and Telegram?") },
+                confirmButton = {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        onClick = {
+                            showConfirmDelete = false
+                            onDeleteFile()
+                        }
+                    ) { Text("Delete") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showConfirmDelete = false }) { Text("Cancel") }
+                }
+            )
         }
     }
 }

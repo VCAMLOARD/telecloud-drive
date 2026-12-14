@@ -55,7 +55,7 @@ class ChunkUploadManager {
     };
   }
 
-  init({ targetPath, size = null, mtime = null, mime = null }) {
+  init({ targetPath, size = null, mtime = null, mime = null, encrypt: requestedEncrypt = null }) {
     const p = norm(targetPath);
     if (p === '/') throw Object.assign(new Error('Cannot overwrite root directory'), { status: 400 });
     this.index.mkdirp(parentOf(p));
@@ -64,7 +64,10 @@ class ChunkUploadManager {
       throw Object.assign(new Error('A folder with that name already exists'), { status: 409 });
     }
 
-    const encrypt = shouldEncryptPath(p, this.auth.config);
+    const encrypt = typeof requestedEncrypt === 'boolean' ? requestedEncrypt : shouldEncryptPath(p, this.auth.config);
+    if (encrypt && !this.index.meta.vault) {
+      throw Object.assign(new Error('Create an Encryption Vault passphrase first in Vault & 2FA.'), { status: 400 });
+    }
     if (encrypt && !this.storage.masterKey) {
       throw Object.assign(new Error('Encryption vault is locked. Unlock vault before uploading encrypted files.'), { status: 403 });
     }
