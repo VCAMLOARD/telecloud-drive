@@ -187,7 +187,7 @@ ${extraJs ? `<script>${extraJs}</script>` : ''}
 </html>`;
 }
 
-async function servePreview(req, res, { node, storage, streamUrl }) {
+async function servePreview(req, res, { node, storage, streamUrl, allowDownload = true }) {
   if (!node || node.type !== 'file') {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     return res.end('File not found');
@@ -201,10 +201,11 @@ async function servePreview(req, res, { node, storage, streamUrl }) {
   const name = baseOf(node.path);
   const ext = path.extname(name).toLowerCase();
 
+  const roAttr = allowDownload ? '' : ' controlsList="nodownload" disablePictureInPicture oncontextmenu="return false;"';
   if (['.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.3gp'].includes(ext)) {
     const html = wrapReaderHtml(
       name,
-      `<video controls autoplay playsinline style="width:100%;max-height:80vh;border-radius:12px;background:#000" src="${escapeHtml(streamUrl)}"></video>`,
+      `<video controls autoplay playsinline${roAttr} style="width:100%;max-height:80vh;border-radius:12px;background:#000" src="${escapeHtml(streamUrl)}"></video>`,
     );
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
@@ -213,25 +214,27 @@ async function servePreview(req, res, { node, storage, streamUrl }) {
   if (['.mp3', '.m4a', '.aac', '.flac', '.ogg', '.opus', '.wav'].includes(ext)) {
     const html = wrapReaderHtml(
       name,
-      `<div style="padding:30px;text-align:center;background:var(--card);border-radius:12px"><audio controls autoplay style="width:100%" src="${escapeHtml(streamUrl)}"></audio></div>`,
+      `<div style="padding:30px;text-align:center;background:var(--card);border-radius:12px"><audio controls autoplay${roAttr} style="width:100%" src="${escapeHtml(streamUrl)}"></audio></div>`,
     );
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
 
   if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp', '.avif'].includes(ext)) {
+    const imgAttr = allowDownload ? '' : ' oncontextmenu="return false;" style="-webkit-user-drag:none;max-width:100%;max-height:84vh;border-radius:10px"';
     const html = wrapReaderHtml(
       name,
-      `<div style="text-align:center"><img style="max-width:100%;max-height:84vh;border-radius:10px" src="${escapeHtml(streamUrl)}" alt="${escapeHtml(name)}"></div>`,
+      `<div style="text-align:center"><img${imgAttr || ' style="max-width:100%;max-height:84vh;border-radius:10px"'} src="${escapeHtml(streamUrl)}" alt="${escapeHtml(name)}"></div>`,
     );
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
 
   if (ext === '.pdf') {
+    const pdfSrc = allowDownload ? streamUrl : `${streamUrl}#toolbar=0&navpanes=0`;
     const html = wrapReaderHtml(
       name,
-      `<iframe src="${escapeHtml(streamUrl)}" style="width:100%;height:84vh;border:none;border-radius:10px;background:#fff"></iframe>`,
+      `<iframe src="${escapeHtml(pdfSrc)}" style="width:100%;height:84vh;border:none;border-radius:10px;background:#fff"></iframe>`,
     );
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);

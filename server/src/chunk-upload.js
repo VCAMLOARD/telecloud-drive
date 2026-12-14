@@ -34,10 +34,25 @@ class ChunkUploadManager {
   _sweep() {
     const now = Date.now();
     for (const [id, s] of this.sessions) {
-      if (now - s.lastActive > 15 * 60 * 1000) {
+      if (now - s.lastActive > 4 * 60 * 60 * 1000) {
         this.abort(id).catch(() => {});
       }
     }
+  }
+
+  getStatus(uploadId) {
+    const s = this.sessions.get(uploadId);
+    if (!s) throw Object.assign(new Error('Upload session not found or expired'), { status: 404 });
+    return {
+      uploadId: s.id,
+      path: s.path,
+      received: s.received,
+      total: s.total,
+      encrypt: s.encrypt,
+      aborted: s.aborted,
+      lastActive: s.lastActive,
+      partCount: s.parts.length,
+    };
   }
 
   init({ targetPath, size = null, mtime = null, mime = null }) {
@@ -121,18 +136,23 @@ class ChunkUploadManager {
     const task = s.queue.then(async () => {
       if (s.aborted) throw Object.assign(new Error('Upload was cancelled'), { status: 499 });
       s.lastActive = Date.now();
+      let slice = buf;
       if (expectedOffset !== null && Number.isFinite(expectedOffset) && expectedOffset !== s.received) {
         if (expectedOffset < s.received) {
-          // Idempotent retry of already-received chunk range
-          return { received: s.received, duplicate: true };
+          const skip = s.received - expectedOffset;
+          if (skip >= buf.length) {
+            // Idempotent retry of already-received chunk range
+            return { received: s.received, duplicate: true };
+          }
+          slice = buf.subarray(skip);
+        } else {
+          throw Object.assign(
+            new Error(`Chunk offset mismatch: expected ${s.received}, got ${expectedOffset}`),
+            { status: 409 },
+          );
         }
-        throw Object.assign(
-          new Error(`Chunk offset mismatch: expected ${s.received}, got ${expectedOffset}`),
-          { status: 409 },
-        );
       }
 
-      let slice = buf;
       while (slice.length > 0) {
         if (!s.envio) this._openPart(s);
         const take = Math.min(slice.length, PART_SIZE - s.inCurrentPart);

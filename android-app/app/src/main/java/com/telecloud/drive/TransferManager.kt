@@ -1,0 +1,607 @@
+package com.telecloud.drive
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import okhttp3.Call
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class TransferSnapshot(
+    val active: Boolean = false,
+    val isDownload: Boolean = false,
+    val activeLabel: String = "",
+    val isUrgent: Boolean = false,
+    val doneBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val queuedCount: Int = 0,
+    val paused: Boolean = false,
+    val upSpeedBps: Long = 0L,
+    val downSpeedBps: Long = 0L,
+    val statusNote: String = "",
+    val completedVersion: Int = 0
+)
+
+data class UploadJob(
+    val uri: Uri,
+    val targetPath: String,
+    val name: String,
+    val size: Long,
+    val mtime: Long,
+    val mime: String?,
+    val urgent: Boolean = false,
+    val allowMobileData: Boolean = false,
+    val ruleId: String? = null,
+    val relPath: String? = null
+)
+
+data class DownloadJob(
+    val url: String,
+    val fileName: String,
+    val subFolder: String,
+    val mimeType: String,
+    val expectedSize: Long
+)
+
+object TransferManager {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
+    private val urgentUploads = ArrayDeque<UploadJob>()
+    private val normalUploads = ArrayDeque<UploadJob>()
+    private val downloadQueue = ArrayDeque<DownloadJob>()
+    private val workerRunning = AtomicBoolean(false)
+
+    @Volatile private var pausedFlag = false
+    @Volatile private var haltedFlag = false
+    @Volatile private var currentCall: Call? = null
+    @Volatile private var currentUploadId: String? = null
+    @Volatile private var activeApiClient: ApiClient? = null
+
+    private val _state = MutableStateFlow(TransferSnapshot())
+    val state: StateFlow<TransferSnapshot> = _state.asStateFlow()
+
+    private fun startServiceIfNeeded(context: Context) {
+        try {
+            val intent = Intent(context.applicationContext, TransferService::class.java)
+            ContextCompat.startForegroundService(context.applicationContext, intent)
+        } catch (_: Exception) {}
+    }
+
+    private fun totalQueuedCountLocked(): Int =
+        urgentUploads.size + normalUploads.size + downloadQueue.size
+
+    fun enqueueUploads(
+        context: Context,
+        items: List<UploadJob>,
+        urgent: Boolean = false,
+        allowMobileData: Boolean = false
+    ) {
+        if (items.isEmpty()) return
+        val appCtx = context.applicationContext
+        synchronized(lock) {
+            haltedFlag = false
+            val mapped = items.map {
+                it.copy(
+                    urgent = urgent || it.urgent,
+                    allowMobileData = allowMobileData || it.allowMobileData
+                )
+            }
+            if (urgent) {
+                urgentUploads.addAll(mapped)
+            } else {
+                normalUploads.addAll(mapped)
+            }
+            _state.value = _state.value.copy(queuedCount = totalQueuedCountLocked())
+        }
+        startServiceIfNeeded(appCtx)
+        kickWorker(appCtx)
+    }
+
+    fun enqueueDownload(
+        context: Context,
+        url: String,
+        fileName: String,
+        subFolder: String,
+        mimeType: String,
+        expectedSize: Long = 0L
+    ) {
+        val appCtx = context.applicationContext
+        synchronized(lock) {
+            haltedFlag = false
+            downloadQueue.addLast(DownloadJob(url, fileName, subFolder, mimeType, expectedSize))
+            _state.value = _state.value.copy(queuedCount = totalQueuedCountLocked())
+        }
+        startServiceIfNeeded(appCtx)
+        kickWorker(appCtx)
+    }
+
+    fun syncAllFoldersNow(context: Context, allowMobileData: Boolean = false) {
+        val appCtx = context.applicationContext
+        startServiceIfNeeded(appCtx)
+        scope.launch {
+            val prefs = AppPrefs(appCtx)
+            if (prefs.serverUrl.isBlank() || prefs.authToken.isBlank()) {
+                prefs.lastSyncSummary = "Sign in to server first"
+                return@launch
+            }
+            val rules = prefs.getSyncRules().filter { it.enabled }
+            if (rules.isEmpty()) {
+                prefs.lastSyncSummary = "No active folder sync rules"
+                _state.value = _state.value.copy(statusNote = "No active folder rules")
+                return@launch
+            }
+
+            _state.value = _state.value.copy(
+                active = true,
+                activeLabel = "Scanning synced folders...",
+                statusNote = "Checking files on device..."
+            )
+            val api = ApiClient(prefs)
+            val db = SyncLedgerDb(appCtx)
+            val scanRes = collectUnsyncedJobs(appCtx, api, db, rules, allowMobileData)
+            if (scanRes.jobs.isEmpty()) {
+                val msg = "Up to date (${scanRes.skipped} unchanged)"
+                prefs.lastSyncSummary = msg
+                _state.value = _state.value.copy(
+                    active = totalQueuedCountLockedSynced() > 0,
+                    activeLabel = if (totalQueuedCountLockedSynced() > 0) _state.value.activeLabel else "",
+                    statusNote = msg,
+                    completedVersion = _state.value.completedVersion + 1
+                )
+            } else {
+                prefs.lastSyncSummary = "Queued ${scanRes.jobs.size} file(s), ${scanRes.skipped} skipped"
+                enqueueUploads(appCtx, scanRes.jobs, urgent = false, allowMobileData = allowMobileData)
+            }
+        }
+    }
+
+    private fun totalQueuedCountLockedSynced(): Int = synchronized(lock) { totalQueuedCountLocked() }
+
+    data class ScanResult(val jobs: List<UploadJob>, val skipped: Int)
+
+    fun collectUnsyncedJobs(
+        context: Context,
+        api: ApiClient,
+        db: SyncLedgerDb,
+        rules: List<SyncRule>,
+        allowMobileData: Boolean
+    ): ScanResult {
+        val jobs = mutableListOf<UploadJob>()
+        var skipped = 0
+        for (rule in rules) {
+            try {
+                val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(rule.treeUri)) ?: continue
+                if (!rootDoc.exists() || !rootDoc.canRead()) continue
+                val candidates = mutableListOf<Pair<String, DocumentFile>>()
+                fun scanDir(dir: DocumentFile, relPrefix: String) {
+                    for (child in dir.listFiles()) {
+                        val childName = child.name ?: continue
+                        val rel = if (relPrefix.isEmpty()) childName else "$relPrefix/$childName"
+                        if (child.isDirectory) {
+                            if (rule.includeSubfolders) scanDir(child, rel)
+                        } else if (child.isFile && rule.matchesFileName(childName)) {
+                            val sz = child.length()
+                            val lm = child.lastModified()
+                            if (!db.isSynced(rule.id, rel, sz, lm)) {
+                                candidates.add(rel to child)
+                            } else {
+                                skipped++
+                            }
+                        }
+                    }
+                }
+                scanDir(rootDoc, "")
+                if (candidates.isEmpty()) continue
+
+                val baseRemote = "/" + rule.remoteFolder.trim().trim('/')
+                val byFolder = candidates.groupBy { (rel, _) ->
+                    val subDir = rel.substringBeforeLast('/', "")
+                    if (subDir.isEmpty()) baseRemote else "$baseRemote/$subDir"
+                }
+
+                for ((remoteDir, items) in byFolder) {
+                    val existsMap = try {
+                        api.checkExists(
+                            remoteDir,
+                            items.map { (rel, doc) -> (doc.name ?: rel.substringAfterLast('/')) to doc.length() }
+                        )
+                    } catch (_: Exception) {
+                        emptyMap()
+                    }
+                    for ((rel, doc) in items) {
+                        val name = doc.name ?: rel.substringAfterLast('/')
+                        val sz = doc.length()
+                        val lm = doc.lastModified()
+                        if (existsMap[name] == true) {
+                            db.markSynced(rule.id, rel, sz, lm)
+                            skipped++
+                        } else {
+                            val targetPath = if (remoteDir == "/") "/$name" else "$remoteDir/$name"
+                            jobs.add(
+                                UploadJob(
+                                    uri = doc.uri,
+                                    targetPath = targetPath,
+                                    name = name,
+                                    size = sz,
+                                    mtime = lm,
+                                    mime = doc.type,
+                                    urgent = false,
+                                    allowMobileData = allowMobileData,
+                                    ruleId = rule.id,
+                                    relPath = rel
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return ScanResult(jobs, skipped)
+    }
+
+    suspend fun runFolderSyncPass(context: Context): String {
+        val appCtx = context.applicationContext
+        val prefs = AppPrefs(appCtx)
+        if (prefs.serverUrl.isBlank() || prefs.authToken.isBlank()) return "Not signed in"
+        val rules = prefs.getSyncRules().filter { it.enabled }
+        if (rules.isEmpty()) return "No active folder sync rules"
+
+        val api = ApiClient(prefs)
+        val db = SyncLedgerDb(appCtx)
+        val scanRes = collectUnsyncedJobs(appCtx, api, db, rules, allowMobileData = !prefs.wifiOnly)
+        var uploaded = 0
+        var failed = 0
+        for (job in scanRes.jobs) {
+            if (haltedFlag) break
+            try {
+                executeResumableUpload(appCtx, prefs, api, db, job)
+                uploaded++
+            } catch (_: Exception) {
+                failed++
+            }
+        }
+        val summary = "Synced: $uploaded uploaded, ${scanRes.skipped} unchanged" +
+            if (failed > 0) ", $failed failed" else ""
+        prefs.lastSyncSummary = summary
+        return summary
+    }
+
+    fun pauseAll() {
+        pausedFlag = true
+        _state.value = _state.value.copy(paused = true, statusNote = "Paused by user", upSpeedBps = 0L, downSpeedBps = 0L)
+        try { currentCall?.cancel() } catch (_: Exception) {}
+    }
+
+    fun resumeAll() {
+        pausedFlag = false
+        _state.value = _state.value.copy(paused = false, statusNote = "Resuming...")
+    }
+
+    fun haltAll() {
+        haltedFlag = true
+        pausedFlag = false
+        synchronized(lock) {
+            urgentUploads.clear()
+            normalUploads.clear()
+            downloadQueue.clear()
+        }
+        try { currentCall?.cancel() } catch (_: Exception) {}
+        val upId = currentUploadId
+        val api = activeApiClient
+        if (upId != null && api != null) {
+            scope.launch { api.abortUpload(upId) }
+        }
+        currentUploadId = null
+        _state.value = TransferSnapshot(
+            active = false,
+            statusNote = "Transfers halted",
+            completedVersion = _state.value.completedVersion
+        )
+    }
+
+    private fun kickWorker(appCtx: Context) {
+        if (!workerRunning.compareAndSet(false, true)) return
+        scope.launch {
+            val prefs = AppPrefs(appCtx)
+            val api = ApiClient(prefs)
+            val db = SyncLedgerDb(appCtx)
+            activeApiClient = api
+            var uploadedInRun = 0
+            try {
+                while (!haltedFlag) {
+                    var nextUpload: UploadJob? = null
+                    var nextDownload: DownloadJob? = null
+                    var remaining = 0
+                    synchronized(lock) {
+                        when {
+                            urgentUploads.isNotEmpty() -> nextUpload = urgentUploads.removeFirst()
+                            downloadQueue.isNotEmpty() -> nextDownload = downloadQueue.removeFirst()
+                            normalUploads.isNotEmpty() -> nextUpload = normalUploads.removeFirst()
+                        }
+                        remaining = totalQueuedCountLocked()
+                    }
+                    if (nextUpload == null && nextDownload == null) break
+
+                    if (nextUpload != null) {
+                        val job = nextUpload!!
+                        _state.value = _state.value.copy(
+                            active = true,
+                            isDownload = false,
+                            activeLabel = job.name,
+                            isUrgent = job.urgent,
+                            doneBytes = 0L,
+                            totalBytes = job.size,
+                            queuedCount = remaining,
+                            paused = pausedFlag,
+                            upSpeedBps = 0L,
+                            downSpeedBps = 0L,
+                            statusNote = if (job.urgent) "Urgent priority upload" else "Uploading..."
+                        )
+                        try {
+                            executeResumableUpload(appCtx, prefs, api, db, job)
+                            uploadedInRun++
+                            _state.value = _state.value.copy(
+                                completedVersion = _state.value.completedVersion + 1
+                            )
+                            if (job.ruleId != null) {
+                                prefs.lastSyncSummary = "Synced $uploadedInRun file(s)"
+                            }
+                        } catch (e: Exception) {
+                            if (!haltedFlag) {
+                                _state.value = _state.value.copy(statusNote = "Failed ${job.name}: ${e.message}")
+                            }
+                        }
+                    } else if (nextDownload != null) {
+                        val dl = nextDownload!!
+                        _state.value = _state.value.copy(
+                            active = true,
+                            isDownload = true,
+                            activeLabel = dl.fileName,
+                            isUrgent = false,
+                            doneBytes = 0L,
+                            totalBytes = dl.expectedSize,
+                            queuedCount = remaining,
+                            paused = pausedFlag,
+                            upSpeedBps = 0L,
+                            downSpeedBps = 0L,
+                            statusNote = "Saving to Downloads/${dl.subFolder}..."
+                        )
+                        try {
+                            executeDownload(appCtx, api, dl)
+                            _state.value = _state.value.copy(
+                                statusNote = "Saved ${dl.fileName}",
+                                completedVersion = _state.value.completedVersion + 1
+                            )
+                        } catch (e: Exception) {
+                            if (!haltedFlag) {
+                                _state.value = _state.value.copy(statusNote = "Download failed: ${e.message}")
+                            }
+                        }
+                    }
+                }
+            } finally {
+                currentUploadId = null
+                currentCall = null
+                workerRunning.set(false)
+                val finalVer = _state.value.completedVersion
+                val lastNote = if (haltedFlag) "Halted" else _state.value.statusNote
+                _state.value = TransferSnapshot(
+                    active = false,
+                    statusNote = lastNote,
+                    completedVersion = finalVer
+                )
+                // Re-check queue in case item arrived during finally
+                val hasMore = synchronized(lock) { totalQueuedCountLocked() > 0 && !haltedFlag }
+                if (hasMore) kickWorker(appCtx)
+            }
+        }
+    }
+
+    private fun isUnmeteredNetwork(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun openStreamAtOffset(context: Context, uri: Uri, offset: Long): InputStream {
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Cannot open source file")
+        if (offset > 0L) {
+            var remaining = offset
+            val skipBuf = ByteArray(64 * 1024)
+            while (remaining > 0L) {
+                val skipped = stream.skip(remaining)
+                if (skipped > 0L) {
+                    remaining -= skipped
+                } else {
+                    val toRead = minOf(skipBuf.size.toLong(), remaining).toInt()
+                    val r = stream.read(skipBuf, 0, toRead)
+                    if (r <= 0) break
+                    remaining -= r
+                }
+            }
+        }
+        return stream
+    }
+
+    private suspend fun executeResumableUpload(
+        context: Context,
+        prefs: AppPrefs,
+        api: ApiClient,
+        db: SyncLedgerDb,
+        job: UploadJob
+    ) {
+        val uploadId = api.initUpload(job.targetPath, job.size, job.mtime, job.mime)
+        currentUploadId = uploadId
+        var stream: InputStream? = null
+        try {
+            val chunkSize = 4 * 1024 * 1024
+            val buffer = ByteArray(chunkSize)
+            var offset = 0L
+            var retries = 0
+
+            while (offset < job.size && !haltedFlag) {
+                while (pausedFlag && !haltedFlag) {
+                    _state.value = _state.value.copy(paused = true, statusNote = "Paused", upSpeedBps = 0L)
+                    delay(250)
+                }
+                if (haltedFlag) break
+
+                while (!haltedFlag && !pausedFlag && !job.allowMobileData && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
+                    _state.value = _state.value.copy(statusNote = "Waiting for Wi-Fi (Mobile Data restricted)", upSpeedBps = 0L)
+                    delay(2000)
+                }
+                if (haltedFlag || pausedFlag) continue
+
+                if (stream == null) {
+                    stream = openStreamAtOffset(context, job.uri, offset)
+                }
+
+                var filled = 0
+                while (filled < chunkSize) {
+                    val r = stream.read(buffer, filled, chunkSize - filled)
+                    if (r <= 0) break
+                    filled += r
+                }
+                if (filled <= 0) break
+
+                var lastSampleMs = System.currentTimeMillis()
+                var lastSampleWritten = 0
+                var currentSpeed = _state.value.upSpeedBps
+                val chunkStartOffset = offset
+                try {
+                    api.putUploadChunk(
+                        uploadId = uploadId,
+                        offset = offset,
+                        data = buffer,
+                        length = filled,
+                        onCallCreated = { currentCall = it },
+                        onSliceProgress = { writtenInChunk ->
+                            val now = System.currentTimeMillis()
+                            val dt = now - lastSampleMs
+                            if (dt >= 350L) {
+                                val dBytes = (writtenInChunk - lastSampleWritten).coerceAtLeast(0)
+                                currentSpeed = (dBytes * 1000L) / dt
+                                lastSampleMs = now
+                                lastSampleWritten = writtenInChunk
+                            }
+                            _state.value = _state.value.copy(
+                                doneBytes = chunkStartOffset + writtenInChunk,
+                                totalBytes = job.size,
+                                upSpeedBps = currentSpeed,
+                                statusNote = if (job.urgent) "Urgent transfer active" else "Uploading..."
+                            )
+                        }
+                    )
+                    currentCall = null
+                    offset += filled
+                    retries = 0
+                    _state.value = _state.value.copy(doneBytes = offset, totalBytes = job.size)
+                } catch (e: Exception) {
+                    currentCall = null
+                    if (haltedFlag) break
+                    try { stream.close() } catch (_: Exception) {}
+                    stream = null
+
+                    if (pausedFlag) {
+                        while (pausedFlag && !haltedFlag) delay(250)
+                        if (haltedFlag) break
+                    } else {
+                        retries++
+                        if (retries > 6) throw e
+                        _state.value = _state.value.copy(
+                            statusNote = "Network interrupted — resuming ($retries/6)...",
+                            upSpeedBps = 0L
+                        )
+                        delay(1500L * retries)
+                    }
+                    val serverReceived = try { api.getUploadStatus(uploadId) } catch (_: Exception) { offset }
+                    offset = serverReceived.coerceIn(0L, job.size)
+                }
+            }
+
+            if (haltedFlag) {
+                api.abortUpload(uploadId)
+                return
+            }
+
+            api.completeUpload(uploadId)
+            if (job.ruleId != null && job.relPath != null) {
+                db.markSynced(job.ruleId, job.relPath, job.size, job.mtime)
+            }
+        } catch (e: Exception) {
+            api.abortUpload(uploadId)
+            throw e
+        } finally {
+            currentUploadId = null
+            currentCall = null
+            try { stream?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun executeDownload(context: Context, api: ApiClient, job: DownloadJob) {
+        var lastMs = System.currentTimeMillis()
+        var lastBytes = 0L
+        var speed = 0L
+        val onProg: (Long, Long) -> Unit = { done, total ->
+            val now = System.currentTimeMillis()
+            val dt = now - lastMs
+            if (dt >= 350L) {
+                speed = ((done - lastBytes).coerceAtLeast(0L) * 1000L) / dt
+                lastMs = now
+                lastBytes = done
+            }
+            _state.value = _state.value.copy(
+                doneBytes = done,
+                totalBytes = if (total > 0L) total else job.expectedSize,
+                downSpeedBps = speed,
+                statusNote = "Downloading..."
+            )
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, job.fileName)
+                put(MediaStore.Downloads.MIME_TYPE, job.mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/${job.subFolder}")
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create download file")
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                api.downloadUrlToStream(job.url, out, { currentCall = it }, onProg)
+            } ?: throw IllegalStateException("Could not open output stream")
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), job.subFolder)
+            dir.mkdirs()
+            FileOutputStream(File(dir, job.fileName)).use { out ->
+                api.downloadUrlToStream(job.url, out, { currentCall = it }, onProg)
+            }
+        }
+        currentCall = null
+    }
+}

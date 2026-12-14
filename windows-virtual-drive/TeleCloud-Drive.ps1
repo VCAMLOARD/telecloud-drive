@@ -16,6 +16,8 @@ New-Item -ItemType Directory -Force -Path $AppDir, $BinDir, $CacheDir | Out-Null
 
 $script:MountProc = $null
 $script:AllowClose = $false
+$script:UploadPaused = $false
+$script:UploadHalted = $false
 
 function Protect-Secret([string]$plain) {
     if ([string]::IsNullOrEmpty($plain)) { return "" }
@@ -208,7 +210,7 @@ function Upload-LargeFiles {
     }
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Multiselect = $true
-    $ofd.Title = "Select file(s) to upload to TeleCloud Drive (supports multi-GB files)"
+    $ofd.Title = "Select file(s) to upload to TeleCloud Drive (4MB resumable chunks)"
     if ($ofd.ShowDialog() -ne "OK") { return }
 
     $remoteDir = [Microsoft.VisualBasic.Interaction]::InputBox("Target folder inside TeleCloud Drive (e.g. /Movies or /Encrypted):", "Target Folder", "/")
@@ -216,52 +218,105 @@ function Upload-LargeFiles {
     $remoteDir = "/" + $remoteDir.Trim().Trim('/')
     if ($remoteDir -eq "/") { $remoteDir = "" }
 
+    $script:UploadPaused = $false
+    $script:UploadHalted = $false
+    $btnUpload.Enabled = $false
+    $btnPauseUpload.Enabled = $true
+    $btnPauseUpload.Text = "Pause Upload"
+    $btnHaltUpload.Enabled = $true
+
     try {
         $loginBody = @{ username = $user; password = $pass } | ConvertTo-Json
         $loginRes = Invoke-RestMethod -Uri "$url/api/auth/login" -Method Post -ContentType "application/json" -Body $loginBody
         $tok = $loginRes.token
 
         $http = New-Object System.Net.Http.HttpClient
-        $http.Timeout = [TimeSpan]::FromMinutes(15)
+        $http.Timeout = [TimeSpan]::FromMinutes(10)
         $http.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $tok)
 
-        $chunkSize = 12 * 1024 * 1024
+        $chunkSize = 4 * 1024 * 1024
         foreach ($localPath in $ofd.FileNames) {
+            if ($script:UploadHalted) { break }
             $fi = Get-Item $localPath
             $targetPath = "$remoteDir/$($fi.Name)"
-            Update-Log "Starting chunked upload: $targetPath ($([Math]::Round($fi.Length / 1MB, 2)) MB)"
-            $initBody = @{ path = $targetPath; size = $fi.Length } | ConvertTo-Json
+            Update-Log "Starting 4MB resumable upload: $targetPath ($([Math]::Round($fi.Length / 1MB, 2)) MB)"
+            $initBody = @{ path = $targetPath; size = $fi.Length; mtime = ([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeMilliseconds() } | ConvertTo-Json
             $initRes = Invoke-RestMethod -Uri "$url/api/upload/init" -Method Post -Headers @{ Authorization = "Bearer $tok" } -ContentType "application/json" -Body $initBody
             $uploadId = $initRes.uploadId
 
             $fs = [System.IO.File]::OpenRead($localPath)
+            $buf = New-Object byte[] $chunkSize
             try {
-                $buf = New-Object byte[] $chunkSize
                 [long]$offset = 0
-                while ($offset -lt $fi.Length) {
+                $retries = 0
+                while ($offset -lt $fi.Length -and -not $script:UploadHalted) {
+                    while ($script:UploadPaused -and -not $script:UploadHalted) {
+                        $lblStatus.Text = "Upload PAUSED: $($fi.Name) ($([Math]::Round($offset / 1MB, 1)) / $([Math]::Round($fi.Length / 1MB, 1)) MB)"
+                        [System.Windows.Forms.Application]::DoEvents()
+                        Start-Sleep -Milliseconds 150
+                    }
+                    if ($script:UploadHalted) { break }
+
+                    $fs.Seek($offset, [System.IO.SeekOrigin]::Begin) | Out-Null
                     $read = $fs.Read($buf, 0, $chunkSize)
                     if ($read -le 0) { break }
-                    $content = New-Object System.Net.Http.ByteArrayContent($buf, 0, $read)
-                    $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
-                    $resp = $http.PutAsync("$url/api/upload/$uploadId/chunk?offset=$offset", $content).GetAwaiter().GetResult()
-                    if (-not $resp.IsSuccessStatusCode) {
-                        throw "Chunk upload failed: $($resp.StatusCode)"
+
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    try {
+                        $content = New-Object System.Net.Http.ByteArrayContent($buf, 0, $read)
+                        $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
+                        $task = $http.PutAsync("$url/api/upload/$uploadId/chunk?offset=$offset", $content)
+                        while (-not $task.IsCompleted) {
+                            [System.Windows.Forms.Application]::DoEvents()
+                            Start-Sleep -Milliseconds 30
+                        }
+                        $resp = $task.GetAwaiter().GetResult()
+                        if (-not $resp.IsSuccessStatusCode) {
+                            throw "HTTP $([int]$resp.StatusCode)"
+                        }
+                        $sw.Stop()
+                        $mbps = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [Math]::Round(($read / 1MB) / $sw.Elapsed.TotalSeconds, 2) } else { 0 }
+                        $offset += $read
+                        $retries = 0
+                        $pct = [Math]::Round(($offset * 100.0) / [Math]::Max(1, $fi.Length))
+                        $lblStatus.Text = "Uploading $($fi.Name): $pct% ($mbps MB/s)"
+                        [System.Windows.Forms.Application]::DoEvents()
+                    } catch {
+                        if ($script:UploadHalted) { break }
+                        $retries++
+                        if ($retries -gt 5) { throw "Network failed after 5 retries: $($_.Exception.Message)" }
+                        Update-Log "Chunk error ($($_.Exception.Message)); checking server offset (retry $retries/5)..."
+                        Start-Sleep -Milliseconds (1500 * $retries)
+                        try {
+                            $st = Invoke-RestMethod -Uri "$url/api/upload/$uploadId/status" -Method Get -Headers @{ Authorization = "Bearer $tok" }
+                            if ($null -ne $st.received) { $offset = [long]$st.received }
+                        } catch {}
                     }
-                    $offset += $read
-                    $pct = [Math]::Round(($offset * 100.0) / [Math]::Max(1, $fi.Length))
-                    $lblStatus.Text = "Uploading $($fi.Name): $pct%"
-                    [System.Windows.Forms.Application]::DoEvents()
                 }
             } finally { $fs.Dispose() }
+
+            if ($script:UploadHalted) {
+                Invoke-RestMethod -Uri "$url/api/upload/$uploadId" -Method Delete -Headers @{ Authorization = "Bearer $tok" } -ErrorAction SilentlyContinue | Out-Null
+                Update-Log "Upload halted and cleaned up: $targetPath"
+                break
+            }
 
             Invoke-RestMethod -Uri "$url/api/upload/$uploadId/complete" -Method Post -Headers @{ Authorization = "Bearer $tok" } | Out-Null
             Update-Log "Completed upload: $targetPath"
         }
+
         $lblStatus.Text = if ($script:MountProc -and -not $script:MountProc.HasExited) { "Status: Mounted on $($cmbDrive.SelectedItem)" } else { "Status: Ready" }
-        [System.Windows.Forms.MessageBox]::Show("Upload completed!", "TeleCloud Drive", "OK", "Information") | Out-Null
+        if (-not $script:UploadHalted) {
+            [System.Windows.Forms.MessageBox]::Show("Upload completed!", "TeleCloud Drive", "OK", "Information") | Out-Null
+        }
     } catch {
         Update-Log "Upload error: $($_.Exception.Message)"
         [System.Windows.Forms.MessageBox]::Show("Upload failed: $($_.Exception.Message)", "TeleCloud Drive", "OK", "Error") | Out-Null
+    } finally {
+        $btnUpload.Enabled = $true
+        $btnPauseUpload.Enabled = $false
+        $btnPauseUpload.Text = "Pause Upload"
+        $btnHaltUpload.Enabled = $false
     }
 }
 
@@ -357,7 +412,11 @@ $btnMount   = Add-Button "2. Mount Virtual Drive"     270 255 235 36 $true
 $btnUnmount = Add-Button "Unmount Drive"              20 300 155 32
 $btnOpen    = Add-Button "Open in Explorer"           185 300 155 32
 $btnPurge   = Add-Button "Purge Smart Cache"          350 300 155 32
-$btnUpload  = Add-Button "Upload Large Files (>100 MB) Directly via Chunked API" 20 342 485 36
+$btnUpload      = Add-Button "Upload Large Files (4MB Resumable Chunks)" 20 342 295 36
+$btnPauseUpload = Add-Button "Pause Upload" 322 342 94 36
+$btnPauseUpload.Enabled = $false
+$btnHaltUpload  = Add-Button "Halt" 422 342 83 36
+$btnHaltUpload.Enabled = $false
 
 Add-Label "Activity Log:" 20 390
 $txtLog = New-Object System.Windows.Forms.TextBox
@@ -375,6 +434,16 @@ $btnPurge.Add_Click({
     Update-Log "Smart local cache cleared."
 })
 $btnUpload.Add_Click({ Upload-LargeFiles })
+$btnPauseUpload.Add_Click({
+    $script:UploadPaused = -not $script:UploadPaused
+    $btnPauseUpload.Text = if ($script:UploadPaused) { "Resume" } else { "Pause Upload" }
+    Update-Log $(if ($script:UploadPaused) { "Upload paused by user." } else { "Upload resumed by user." })
+})
+$btnHaltUpload.Add_Click({
+    $script:UploadHalted = $true
+    $script:UploadPaused = $false
+    Update-Log "Halt requested - stopping upload..."
+})
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $trayMenu.Items.Add("Show Window", $null, { $form.Show(); $form.WindowState = "Normal" }) | Out-Null

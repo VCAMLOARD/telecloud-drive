@@ -3,10 +3,8 @@ package com.telecloud.drive
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
-import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
-import androidx.documentfile.provider.DocumentFile
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -18,6 +16,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Calendar
 import java.util.concurrent.TimeUnit
 
 class FolderSyncWorker(
@@ -27,106 +26,15 @@ class FolderSyncWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val prefs = AppPrefs(applicationContext)
-        if (prefs.serverUrl.isBlank() || prefs.authToken.isBlank()) {
-            return@withContext Result.success()
-        }
-        val rules = prefs.getSyncRules().filter { it.enabled }
-        if (rules.isEmpty()) {
-            prefs.lastSyncSummary = "No active folder sync rules"
-            return@withContext Result.success()
-        }
-
-        val api = ApiClient(prefs)
-        val db = SyncLedgerDb(applicationContext)
-        val resolver = applicationContext.contentResolver
-
-        var uploadedCount = 0
-        var skippedCount = 0
-        var errorCount = 0
-
-        for (rule in rules) {
-            try {
-                val rootDoc = DocumentFile.fromTreeUri(applicationContext, Uri.parse(rule.treeUri))
-                    ?: continue
-                if (!rootDoc.exists() || !rootDoc.canRead()) continue
-
-                val candidates = mutableListOf<Pair<String, DocumentFile>>()
-                fun scanDir(dir: DocumentFile, relPrefix: String) {
-                    for (child in dir.listFiles()) {
-                        val childName = child.name ?: continue
-                        val rel = if (relPrefix.isEmpty()) childName else "$relPrefix/$childName"
-                        if (child.isDirectory) {
-                            if (rule.includeSubfolders) scanDir(child, rel)
-                        } else if (child.isFile && rule.matchesFileName(childName)) {
-                            val sz = child.length()
-                            val lm = child.lastModified()
-                            if (!db.isSynced(rule.id, rel, sz, lm)) {
-                                candidates.add(rel to child)
-                            } else {
-                                skippedCount++
-                            }
-                        }
-                    }
-                }
-                scanDir(rootDoc, "")
-
-                if (candidates.isEmpty()) continue
-
-                val baseRemote = "/" + rule.remoteFolder.trim().trim('/')
-                val byFolder = candidates.groupBy { (rel, _) ->
-                    val subDir = rel.substringBeforeLast('/', "")
-                    if (subDir.isEmpty()) baseRemote else "$baseRemote/$subDir"
-                }
-
-                for ((remoteDir, items) in byFolder) {
-                    val existsMap = try {
-                        api.checkExists(
-                            remoteDir,
-                            items.map { (rel, doc) -> (doc.name ?: rel.substringAfterLast('/')) to doc.length() }
-                        )
-                    } catch (_: Exception) {
-                        emptyMap()
-                    }
-
-                    for ((rel, doc) in items) {
-                        if (isStopped) break
-                        val name = doc.name ?: rel.substringAfterLast('/')
-                        val sz = doc.length()
-                        val lm = doc.lastModified()
-                        if (existsMap[name] == true) {
-                            db.markSynced(rule.id, rel, sz, lm)
-                            skippedCount++
-                            continue
-                        }
-                        try {
-                            val targetPath = if (remoteDir == "/") "/$name" else "$remoteDir/$name"
-                            val input = resolver.openInputStream(doc.uri) ?: continue
-                            input.use { stream ->
-                                api.uploadChunked(
-                                    targetPath = targetPath,
-                                    size = sz,
-                                    mtime = lm,
-                                    mime = doc.type,
-                                    input = stream
-                                )
-                            }
-                            db.markSynced(rule.id, rel, sz, lm)
-                            uploadedCount++
-                        } catch (_: Exception) {
-                            errorCount++
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                errorCount++
+        try {
+            val summary = TransferManager.runFolderSyncPass(applicationContext)
+            if (summary.contains("uploaded") && !summary.startsWith("Synced: 0 uploaded")) {
+                postDoneNotification(summary)
             }
-        }
-
-        val summary = "Synced: $uploadedCount uploaded, $skippedCount unchanged" +
-            if (errorCount > 0) ", $errorCount failed" else ""
-        prefs.lastSyncSummary = summary
-        if (uploadedCount > 0) {
-            postDoneNotification(summary)
+        } finally {
+            if (prefs.scheduleMode != "interval") {
+                SyncScheduler.scheduleConfigured(applicationContext)
+            }
         }
         Result.success()
     }
@@ -142,7 +50,7 @@ class FolderSyncWorker(
             }
             val notif = NotificationCompat.Builder(applicationContext, chanId)
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentTitle("TeleCloud Drive Sync")
+                .setContentTitle("TeleCloud Drive Scheduled Backup")
                 .setContentText(msg)
                 .setAutoCancel(true)
                 .build()
@@ -153,31 +61,83 @@ class FolderSyncWorker(
 
 object SyncScheduler {
     private const val UNIQUE_PERIODIC = "telecloud_folder_sync"
-    private const val UNIQUE_NOW = "telecloud_folder_sync_now"
+    private const val UNIQUE_SCHEDULED = "telecloud_folder_sync_scheduled"
 
     fun schedulePeriodic(context: Context) {
+        scheduleConfigured(context)
+    }
+
+    fun computeNextDelayMs(
+        mode: String,
+        hour: Int,
+        minute: Int,
+        daysCsv: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
+            set(Calendar.MINUTE, minute.coerceIn(0, 59))
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        if (mode == "weekly") {
+            val days = daysCsv.split(',')
+                .mapNotNull { it.trim().toIntOrNull() }
+                .filter { it in Calendar.SUNDAY..Calendar.SATURDAY }
+                .ifEmpty { listOf(Calendar.SUNDAY) }
+                .toSet()
+            for (dOffset in 0..7) {
+                val probe = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, dOffset) }
+                if (probe.get(Calendar.DAY_OF_WEEK) in days && probe.timeInMillis > nowMs + 60_000L) {
+                    return probe.timeInMillis - nowMs
+                }
+            }
+        }
+        if (cal.timeInMillis <= nowMs + 60_000L) {
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+        }
+        return (cal.timeInMillis - nowMs).coerceAtLeast(60_000L)
+    }
+
+    fun scheduleConfigured(context: Context) {
         val prefs = AppPrefs(context)
         val rules = prefs.getSyncRules().filter { it.enabled }
         val wm = WorkManager.getInstance(context)
         if (rules.isEmpty()) {
             wm.cancelUniqueWork(UNIQUE_PERIODIC)
+            wm.cancelUniqueWork(UNIQUE_SCHEDULED)
             return
         }
-        val intervalMin = prefs.syncIntervalMinutes.coerceAtLeast(15).toLong()
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (prefs.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .setRequiresCharging(prefs.chargingOnly)
             .build()
-        val req = PeriodicWorkRequestBuilder<FolderSyncWorker>(intervalMin, TimeUnit.MINUTES)
-            .setConstraints(constraints)
-            .build()
-        wm.enqueueUniquePeriodicWork(UNIQUE_PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, req)
+
+        if (prefs.scheduleMode == "daily" || prefs.scheduleMode == "weekly") {
+            wm.cancelUniqueWork(UNIQUE_PERIODIC)
+            val delayMs = computeNextDelayMs(
+                mode = prefs.scheduleMode,
+                hour = prefs.scheduleHour,
+                minute = prefs.scheduleMinute,
+                daysCsv = prefs.scheduleDaysCsv
+            )
+            val req = OneTimeWorkRequestBuilder<FolderSyncWorker>()
+                .setConstraints(constraints)
+                .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                .build()
+            wm.enqueueUniqueWork(UNIQUE_SCHEDULED, ExistingWorkPolicy.REPLACE, req)
+        } else {
+            wm.cancelUniqueWork(UNIQUE_SCHEDULED)
+            val intervalMin = prefs.syncIntervalMinutes.coerceAtLeast(15).toLong()
+            val req = PeriodicWorkRequestBuilder<FolderSyncWorker>(intervalMin, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .build()
+            wm.enqueueUniquePeriodicWork(UNIQUE_PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, req)
+        }
     }
 
-    fun runNow(context: Context) {
-        val req = OneTimeWorkRequestBuilder<FolderSyncWorker>()
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_NOW, ExistingWorkPolicy.REPLACE, req)
+    fun runNow(context: Context, allowMobileData: Boolean = false) {
+        TransferManager.syncAllFoldersNow(context, allowMobileData)
     }
 }

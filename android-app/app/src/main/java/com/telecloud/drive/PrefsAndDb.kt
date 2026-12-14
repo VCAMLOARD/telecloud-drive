@@ -4,6 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 
 class AppPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("telecloud_prefs", Context.MODE_PRIVATE)
@@ -32,9 +35,82 @@ class AppPrefs(context: Context) {
         get() = prefs.getInt("sync_interval_min", 60)
         set(value) = prefs.edit().putInt("sync_interval_min", value).apply()
 
+    var scheduleMode: String
+        get() = prefs.getString("schedule_mode", "interval") ?: "interval"
+        set(value) = prefs.edit().putString("schedule_mode", value).apply()
+
+    var scheduleHour: Int
+        get() = prefs.getInt("schedule_hour", 2)
+        set(value) = prefs.edit().putInt("schedule_hour", value.coerceIn(0, 23)).apply()
+
+    var scheduleMinute: Int
+        get() = prefs.getInt("schedule_minute", 0)
+        set(value) = prefs.edit().putInt("schedule_minute", value.coerceIn(0, 59)).apply()
+
+    var scheduleDaysCsv: String
+        get() = prefs.getString("schedule_days_csv", "1") ?: "1" // Calendar.SUNDAY = 1
+        set(value) = prefs.edit().putString("schedule_days_csv", value).apply()
+
+    var sortMode: String
+        get() = prefs.getString("sort_mode", "name_asc") ?: "name_asc"
+        set(value) = prefs.edit().putString("sort_mode", value).apply()
+
+    var gridView: Boolean
+        get() = prefs.getBoolean("grid_view", false)
+        set(value) = prefs.edit().putBoolean("grid_view", value).apply()
+
+    var biometricEnabled: Boolean
+        get() = prefs.getBoolean("biometric_enabled", false)
+        set(value) = prefs.edit().putBoolean("biometric_enabled", value).apply()
+
+    var autoLockTimeoutSec: Int
+        get() = prefs.getInt("auto_lock_sec", 60)
+        set(value) = prefs.edit().putInt("auto_lock_sec", value).apply()
+
     var lastSyncSummary: String
         get() = prefs.getString("last_sync_summary", "Not run yet") ?: "Not run yet"
         set(value) = prefs.edit().putString("last_sync_summary", value).apply()
+
+    private fun hashPin(pin: String, saltB64: String): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(saltB64.toByteArray(Charsets.UTF_8))
+        md.update(":".toByteArray(Charsets.UTF_8))
+        md.update(pin.toByteArray(Charsets.UTF_8))
+        return md.digest()
+    }
+
+    fun hasPin(): Boolean = !(prefs.getString("pin_hash", "") ?: "").isBlank()
+
+    fun setPin(pin: String) {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val saltB64 = Base64.getEncoder().encodeToString(salt)
+        val digestB64 = Base64.getEncoder().encodeToString(hashPin(pin, saltB64))
+        prefs.edit()
+            .putString("pin_salt", saltB64)
+            .putString("pin_hash", digestB64)
+            .apply()
+    }
+
+    fun verifyPin(pin: String): Boolean {
+        val salt = prefs.getString("pin_salt", "") ?: ""
+        val stored = prefs.getString("pin_hash", "") ?: ""
+        if (salt.isBlank() || stored.isBlank()) return false
+        return try {
+            val expected = Base64.getDecoder().decode(stored)
+            val got = hashPin(pin, salt)
+            MessageDigest.isEqual(expected, got)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun clearPin() {
+        prefs.edit()
+            .remove("pin_salt")
+            .remove("pin_hash")
+            .putBoolean("biometric_enabled", false)
+            .apply()
+    }
 
     fun getSyncRules(): List<SyncRule> =
         SyncRule.listFromJson(prefs.getString("sync_rules", "") ?: "")

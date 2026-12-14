@@ -47,8 +47,9 @@ class TelegramStorage {
     this.client = new TelegramClient(new StringSession(session), this.apiId, this.apiHash, {
       connectionRetries: 10,
       autoReconnect: true,
+      receiveUpdates: false,
       deviceModel: 'TeleCloud Drive',
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       systemVersion: 'Ubuntu Linux',
     });
     this.client.setLogLevel('error');
@@ -68,8 +69,9 @@ class TelegramStorage {
     const probe = new TelegramClient(new StringSession(''), id, hash, {
       connectionRetries: 2,
       autoReconnect: false,
+      receiveUpdates: false,
       deviceModel: 'TeleCloud Drive',
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       systemVersion: 'Ubuntu Linux',
     });
     probe.setLogLevel('error');
@@ -254,7 +256,7 @@ class TelegramStorage {
             qrDataUrl,
             expiresAt: tok.expires * 1000,
           };
-          const ms = Math.max(4000, Math.min(tok.expires * 1000 - Date.now() - 2000, 25000));
+          const ms = Math.max(2500, Math.min(tok.expires * 1000 - Date.now() - 2000, 4000));
           await new Promise((res) => {
             wake = res;
             cancel.wake = res;
@@ -806,6 +808,13 @@ class TelegramStorage {
     const buf = await this.client.downloadMedia(best, {});
     const data = JSON.parse(Buffer.from(buf).toString('utf8'));
     return { msgId: best.id, data };
+  }
+
+  async sendSelfMessage(text) {
+    if (!this.client) throw new Error('Telegram client is not initialized.');
+    await this.connect();
+    if (!this.authorized) throw new Error('Telegram account is not authorized yet.');
+    return this.client.sendMessage('me', { message: String(text) });
   }
 
   async disconnect() {

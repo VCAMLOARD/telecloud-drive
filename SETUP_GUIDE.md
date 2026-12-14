@@ -1,12 +1,12 @@
-# TeleCloud Drive — Step-by-Step Self-Hosting & Setup Guide
+# TeleCloud Drive v1.1.0 — Self-Hosting & User Guide
 
-Follow these steps to run your own completely private **TeleCloud Drive** server on an Ubuntu cloud VM (such as an Oracle Cloud Always-Free Ubuntu VM) and connect your **Windows 11 Laptop**, **Android Phone**, **Android TV**, and **WebDAV File Explorers**.
+Follow these steps to deploy **TeleCloud Drive** on an Ubuntu Linux cloud VM (such as Oracle Cloud Always-Free Ubuntu) and connect your **Windows 11 Laptop**, **Android Phone**, **Smart Android TV**, **Family Members**, and **WebDAV Explorers**.
 
-> **Privacy Note:** Your server credentials, Telegram session, and file index stay 100% private inside `/home/ubuntu/telecloud-drive/data/` on your own server.
+> **Privacy Note:** Your server credentials, Telegram session, file index, and user vaults live exclusively in `/home/ubuntu/telecloud-drive/data/` on your own VM.
 
 ---
 
-## Part 1: Deploy the Server on Ubuntu Linux (5 Minutes)
+## Part 1: Deploy the Server on Ubuntu Linux
 
 SSH into your Ubuntu VM (`ssh ubuntu@YOUR_SERVER_IP`) and run:
 
@@ -19,7 +19,7 @@ rm -f /tmp/node.tar.xz
 node -v
 ```
 
-### 2. Clone & Install Server Dependencies
+### 2. Clone & Install Dependencies
 ```bash
 git clone https://github.com/VCAMLOARD/telecloud-drive.git ~/telecloud-repo
 mkdir -p ~/telecloud-drive/data
@@ -27,8 +27,9 @@ cp -r ~/telecloud-repo/server/* ~/telecloud-drive/
 cd ~/telecloud-drive
 npm install --omit=dev --ignore-scripts
 ```
+*(If upgrading an existing install, copy `src/`, `public/`, and `package.json`, keeping `data/` untouched!)*
 
-### 3. Create the 24/7 `systemd` Service (Low RAM: 128 MB Cap)
+### 3. Configure 24/7 `systemd` Service (Low Memory: 128 MB Cap)
 ```bash
 sudo tee /etc/systemd/system/telecloud.service >/dev/null <<'EOF'
 [Unit]
@@ -55,85 +56,76 @@ sudo systemctl enable --now telecloud
 sleep 3
 cat ~/telecloud-drive/data/CREDENTIALS.txt
 ```
-Save the generated **Username** (`admin`) and **Password** shown by `CREDENTIALS.txt`.
 
-### 4. Expose Over Public HTTPS (Zero Client VPN Required)
-Pick **one** of these options so your phone, laptop, and TV can reach your server via `https://` without opening firewall ports or toggling VPNs on your phone:
-
-- **Option A — Tailscale Funnel (Recommended: Permanent Static URL, No Upload Size Cap)**
-  1. Install Tailscale on the Ubuntu server (`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`).
-  2. Enable Funnel once in your Tailscale Admin console (`tailscale funnel --bg 3090` will print the 1-click activation link if not yet enabled).
-  3. Run:
-     ```bash
-     sudo tailscale funnel --bg 3090
-     sudo tailscale funnel status
-     ```
-  4. Your permanent HTTPS URL is `https://<your-machine>.<your-tailnet>.ts.net`.
-
-- **Option B — Custom Domain + Caddy HTTPS**
-  Point an A/AAAA DNS record to your VPS, open TCP 443, and proxy `https://cloud.yourdomain.com -> 127.0.0.1:3090`.
-
-- **Option C — Cloudflare Quick Tunnel (Temporary Testing)**
-  Install `cloudflared` and run `cloudflared tunnel --url http://127.0.0.1:3090`. *(Note: URL changes on restart and caps single HTTP requests at 100 MB, though the built-in chunked uploader handles multi-GB files.)*
+### 4. Expose Over Permanent Public HTTPS (No Client VPN Toggle Required)
+- **Option A — Tailscale Funnel (Recommended: Static HTTPS URL & Zero Upload Size Cap)**:
+  ```bash
+  curl -fsSL https://tailscale.com/install.sh | sh
+  sudo tailscale up
+  sudo tailscale funnel --bg 3090
+  sudo tailscale funnel status
+  ```
+- **Option B — Custom Domain + Reverse Proxy** (`https://cloud.yourdomain.com -> 127.0.0.1:3090`).
 
 ---
 
-## Part 2: Link Your Secondary Telegram Account & Choose Channel
-
-Using a **secondary Telegram account** keeps your primary personal Telegram account 100% isolated.
-
-1. Open your server's HTTPS URL in a browser and sign in with `admin` and the password from `CREDENTIALS.txt`.
+## Part 2: Link Secondary Telegram Account & Channel
+1. Open your server HTTPS URL in a browser and sign in with `admin` and the generated password.
 2. Open the **Telegram Account** tab.
-3. On your **secondary Telegram account**, log in at [my.telegram.org](https://my.telegram.org) → **API development tools** → create an app and copy `api_id` and `api_hash`.
-4. Paste `api_id` and `api_hash` into **1. App API Keys** and click **Save & Validate API Keys**.
-5. Click **Scan QR Code (Recommended)** and scan with your **secondary Telegram mobile app** (*Settings → Devices → Link Desktop Device*), **or** sign in via Phone Number + Code + 2FA.
-6. **Storage Channel Selection**:
-   - TeleCloud automatically creates and links a private broadcast channel named **`TeleCloud Drive`** in that secondary account.
-   - To use a different private channel (or create a custom-named private channel), use **3. Storage Telegram Channel** right inside the **Telegram Account** tab.
+3. On your **secondary Telegram account**, create API keys at [my.telegram.org](https://my.telegram.org) → **API development tools**, then save `api_id` & `api_hash`.
+4. Link via **Scan QR Code** (or Phone + Code + 2FA).
+5. Use **3. Storage Telegram Channel** to pick an existing private channel or create a custom private storage channel.
 
 ---
 
-## Part 3: Enable Encryption Vault (Optional)
-
-1. Open the **Encryption Vault** tab.
-2. Enter a passphrase (minimum 6 characters) and choose:
-   - **Vault Mode (Recommended)**: Encrypts everything uploaded inside `/Encrypted` using `AES-256-CTR` with scrambled filenames on Telegram, while keeping normal folders unencrypted.
-   - **Full Drive Mode**: Encrypts every newly uploaded file across the entire drive.
-3. Keep your passphrase backed up safely — like Icedrive's zero-knowledge vault, forgotten passphrases cannot recover encrypted files.
-
----
-
-## Part 4: Install Client Apps
-
-Download pre-built binaries from [GitHub Releases](https://github.com/VCAMLOARD/telecloud-drive/releases) or directly from your server's **Connect Devices & WebDAV** tab:
-
-### A. Android Phone & Smart Android TV (`TeleCloud-Universal-Mobile-TV.apk`)
-1. Install `TeleCloud-Universal-Mobile-TV.apk` on your phone (or sideload onto your Android TV / Mi Box).
-2. Enter your **Server HTTPS URL**, **Username**, and **Password**.
-3. **Create Folders & Open Without Downloading**: Tap `+ New Folder` to organize folders, or tap any Video, Image, PDF, Word (`.docx`), or Excel (`.xlsx`) file to view/stream immediately without downloading.
-4. **Selective Folder & File-Type Auto-Sync** (Phone):
-   - Open the **Auto-Sync** tab → **+ Add Folder**.
-   - Pick a local phone folder (e.g. `DCIM/Camera` or `Documents`).
-   - Enter the destination cloud folder (e.g. `/PhoneBackup/Camera`).
-   - Check only the file formats you want (`Images`, `Videos`, `Documents`, `Audio`, `Archives`, or custom extensions like `pdf,jpg`).
-   - Choose `Wi-Fi only` and sync interval (`15m`, `1h`, `6h`). If Telegram hits a rate-limit cooldown, the SQLite sync ledger safely pauses and resumes remaining files on the next cycle with zero duplicates.
-
-### B. Windows 11 Virtual Drive (`TeleCloud-Windows11-VirtualDrive.zip`)
-1. Extract `TeleCloud-Windows11-VirtualDrive.zip` (e.g., to `C:\TeleCloudDrive`).
-2. Double-click `Start-TeleCloud-Drive.bat` (or `Launch-Silent.vbs`).
-3. Enter your **Server HTTPS URL**, **Username**, and **Password**, pick a drive letter (`T:` default) and smart local cache limit (`5G`), then click **1. Install WinFsp + Rclone**.
-4. Click **2. Mount Virtual Drive** — `T:\` appears inside Windows 11 File Explorer with smart local caching!
-5. *(Tip)* For uploading giant multi-GB files directly from Windows, click **Upload Large Files (>100 MB) Directly via Chunked API** inside the manager window.
-
-### C. WebDAV Network File Explorers (Kodi, VLC, CX File Explorer, Solid Explorer, macOS)
-Connect using:
-- **URL**: `https://<your-server-url>/webdav/`
-- **Username / Password**: Your TeleCloud Drive login credentials.
+## Part 3: Encryption Vault & Recovery Setup
+1. Open **Encryption Vault** in Web or Android **Backup & Settings**.
+2. Create your Vault passphrase and select:
+   - **Vault Mode**: Encrypts files inside `/Encrypted` only (recommended).
+   - **Full Drive Mode**: Encrypts every new upload everywhere.
+3. **Link Recovery Methods (while Vault is unlocked)**:
+   - **24-Character Offline Recovery Key**: Generate and save safely offline.
+   - **Authenticator App (`TOTP`)**: Scan the QR code (or copy the manual Base32 secret) in Google Authenticator / Aegis / Authy / Bitwarden and confirm the 6-digit code.
+   - **Telegram Saved Messages OTP**: 1-click toggle sending 6-digit reset OTPs to your linked Telegram Saved Messages.
+   - **Email OTP (Optional)**: Configure SMTPS (`465`) or STARTTLS (`587`) credentials in the Web Console.
+   If you ever forget your Vault passphrase, use **Forgot Passphrase? Reset Vault** with any enabled method to set a new passphrase without losing your encrypted files!
 
 ---
 
-## Part 5: Bulk Evacuation Backup (Download Everything in Size-Capped Parts)
-If you ever want to pull your files off Telegram:
-1. Open **Bulk Backup Export** (in the Web Console or Android app).
-2. Choose `/` (Entire Drive) or a specific folder and set your max download size per part (`500 MB`, `1 GB`, `2 GB`, `5 GB`, `10 GB`, or `Full Data`).
-3. Click **Calculate Download Parts** and download each `STORE`-mode `.zip` part (with zero server disk used; files exceeding your cap can automatically be split into `.part001`, `.part002`, ... chunks).
+## Part 4: Install & Share Client Apps (v1.1.0)
+
+Share these links with your own devices or family members:
+- `https://<your-server-url>/downloads/TeleCloud.apk` (Android Phone & Smart Android TV)
+- `https://<your-server-url>/downloads/TeleCloud-Windows11-VirtualDrive.zip` (Windows 11 PC)
+- Or from [GitHub Releases](https://github.com/VCAMLOARD/telecloud-drive/releases).
+
+### A. Android Mobile + Smart Android TV (`TeleCloud.apk`)
+- **Sort & Grid View**: Sort by Name, Date, File Type, or Size and toggle between List and Icon Grid views.
+- **Urgent Priority Upload + Mobile Data**: Tap **⚡ Urgent Push** (or **Share → TeleCloud** from any app) to jump files to the front of the queue and optionally allow Mobile Data upload.
+- **Live Transfer Monitor & Pause/Halt**: Watch real-time `↑/↓` transfer speeds, pause during sensitive transactions or shutdowns, or halt transfers anytime. `4 MB` chunk resume automatically recovers across Wi-Fi ↔ Mobile Data switches.
+- **Scheduled Backup (`Auto-Sync` tab)**: Pick Periodic (`15m`/`1h`/`6h`), Daily Time (e.g., `02:00` night), or Specific Days (e.g., Sunday `02:00`), plus immediate foreground **Sync All Now**.
+- **App Screen Lock**: Enable a 4–6 digit PIN + Fingerprint/Biometric unlock + auto-lock timeout in **Backup & Settings**.
+
+### B. Family Multi-User Accounts (Isolated Workspaces)
+1. Admin opens **Family Users** (Web) or **Backup & Settings → Family Multi-User Accounts** (Android).
+2. Create an account (e.g., `sister` + password).
+3. Send her the APK / Windows ZIP download link, your server HTTPS URL, and her username/password. Her files, Telegram link, channel, Encryption Vault, WebDAV mount, and shares are completely isolated from `admin`.
+
+### C. Public Share Links (`/s/:token`)
+Tap **Share** on any file or folder and pick:
+- **View / Stream Only**: Recipients can view/stream in their browser while downloads (`HTTP 403`) are blocked.
+- **View + Download**: Recipients can preview and download files or folder ZIPs.
+- Optional expiry (`24h`/`7d`/`30d`/`Never`) and share password.
+
+### D. Windows 11 Virtual Drive (`TeleCloud-Windows11-VirtualDrive.zip`)
+1. Extract the ZIP to `C:\TeleCloudDrive` and run `Start-TeleCloud-Drive.bat`.
+2. Enter your Server URL, username, password, drive letter (`T:`), and click **1. Install WinFsp + Rclone** → **2. Mount Virtual Drive**.
+3. Use **Upload Large Files (4MB Resumable Chunks)** with live `MB/s` status, **Pause**, and **Halt** for multi-GB uploads.
+
+---
+
+## Part 5: Bulk & Selective File-Type Evacuation Download
+Open **Bulk Backup Export** (Web or Android):
+1. Choose `/` or a folder, set max size per ZIP part (`500 MB`, `1 GB`, `2 GB`, `5 GB`, `10 GB`, or `Single Archive`).
+2. Select **Complete Data (All)** or filter to **Images**, **Videos**, **Documents**, **Audio**, **Archives**, **Other**, or custom extensions (`psd,raw,...`).
+3. Download each streaming `STORE` ZIP part with zero server disk overhead.

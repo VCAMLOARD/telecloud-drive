@@ -1,12 +1,10 @@
 package com.telecloud.drive
 
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,32 +20,49 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sort
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,7 +75,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,15 +90,19 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 fun queryFileMeta(context: Context, uri: Uri): Triple<String, Long, String?> {
@@ -101,32 +123,73 @@ fun queryFileMeta(context: Context, uri: Uri): Triple<String, Long, String?> {
     return Triple(name, size.coerceAtLeast(0L), mime)
 }
 
-fun downloadUrlToDownloads(
-    context: Context,
-    api: ApiClient,
-    url: String,
-    fileName: String,
-    subFolder: String,
-    mimeType: String,
-    onProgress: (Long, Long) -> Unit
-) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, mimeType)
-            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$subFolder")
+private fun sortEntriesList(entries: List<DriveEntry>, sortMode: String): List<DriveEntry> {
+    return entries.sortedWith(Comparator { a, b ->
+        val df = if (a.isDir == b.isDir) 0 else if (a.isDir) -1 else 1
+        if (sortMode != "type_asc" && df != 0) return@Comparator df
+        when (sortMode) {
+            "name_desc" -> b.name.compareTo(a.name, ignoreCase = true)
+            "date_desc" -> b.mtime.compareTo(a.mtime).let { if (it != 0) it else a.name.compareTo(b.name, true) }
+            "date_asc" -> a.mtime.compareTo(b.mtime).let { if (it != 0) it else a.name.compareTo(b.name, true) }
+            "size_desc" -> b.size.compareTo(a.size).let { if (it != 0) it else a.name.compareTo(b.name, true) }
+            "type_asc" -> {
+                if (df != 0) df
+                else {
+                    val ea = a.ext.ifBlank { "zzz" }
+                    val eb = b.ext.ifBlank { "zzz" }
+                    ea.compareTo(eb).let { if (it != 0) it else a.name.compareTo(b.name, true) }
+                }
+            }
+            else -> a.name.compareTo(b.name, ignoreCase = true)
         }
-        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw IllegalStateException("Could not create download file")
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-            api.downloadUrlToStream(url, out, onProgress)
-        } ?: throw IllegalStateException("Could not open output stream")
-    } else {
-        @Suppress("DEPRECATION")
-        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subFolder)
-        dir.mkdirs()
-        FileOutputStream(File(dir, fileName)).use { out ->
-            api.downloadUrlToStream(url, out, onProgress)
+    })
+}
+
+@Composable
+fun LiveTransferBanner() {
+    val snap by TransferManager.state.collectAsState()
+    if (!snap.active && !snap.paused && snap.queuedCount == 0) return
+
+    val pct = if (snap.totalBytes > 0L) (snap.doneBytes.toFloat() / snap.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+    val speedTxt = when {
+        snap.paused -> "PAUSED"
+        snap.isDownload && snap.downSpeedBps > 0 -> "↓ ${formatSpeed(snap.downSpeedBps)}"
+        !snap.isDownload && snap.upSpeedBps > 0 -> "↑ ${formatSpeed(snap.upSpeedBps)}"
+        else -> snap.statusNote
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = (if (snap.isUrgent) "⚡ " else "") + snap.activeLabel.ifBlank { "Transferring..." },
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${formatBytes(snap.doneBytes)} / ${formatBytes(snap.totalBytes)} • $speedTxt" +
+                            if (snap.queuedCount > 0) " • +${snap.queuedCount} queued" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF38BDF8)
+                    )
+                }
+                IconButton(onClick = { if (snap.paused) TransferManager.resumeAll() else TransferManager.pauseAll() }) {
+                    Icon(
+                        if (snap.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (snap.paused) "Resume" else "Pause",
+                        tint = Color(0xFFFBBF24)
+                    )
+                }
+                IconButton(onClick = { TransferManager.haltAll() }) {
+                    Icon(Icons.Default.Stop, contentDescription = "Halt", tint = Color(0xFFFCA5A5))
+                }
+            }
+            LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -134,25 +197,36 @@ fun downloadUrlToDownloads(
 @Composable
 fun DriveExplorerTab(
     api: ApiClient,
+    prefs: AppPrefs,
     onNotify: (String) -> Unit,
+    onLockNow: () -> Unit,
     onUnauthorized: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val snap by TransferManager.state.collectAsState()
 
     var currentPath by remember { mutableStateOf("/") }
     var entries by remember { mutableStateOf<List<DriveEntry>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
+    var sortMode by remember { mutableStateOf(prefs.sortMode) }
+    var gridView by remember { mutableStateOf(prefs.gridView) }
+    var showSortMenu by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
-    var uploadStatus by remember { mutableStateOf<String?>(null) }
-    var uploadProgress by remember { mutableStateOf(0f) }
 
     var showNewFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
 
+    var showUrgentPrompt by remember { mutableStateOf(false) }
+    var urgentAllowMobile by remember { mutableStateOf(true) }
+
     var activeActionEntry by remember { mutableStateOf<DriveEntry?>(null) }
     var moveEntry by remember { mutableStateOf<DriveEntry?>(null) }
     var moveDestPath by remember { mutableStateOf("") }
+    var shareEntry by remember { mutableStateOf<DriveEntry?>(null) }
+    var showSharesManager by remember { mutableStateOf(false) }
+    var activeShares by remember { mutableStateOf<List<ShareLink>>(emptyList()) }
 
     var viewerData by remember { mutableStateOf<Pair<DriveEntry, SignedUrls>?>(null) }
 
@@ -176,38 +250,52 @@ fun DriveExplorerTab(
     }
 
     LaunchedEffect(Unit) { reload("/") }
+    LaunchedEffect(snap.completedVersion) {
+        if (snap.completedVersion > 0) reload(currentPath)
+    }
 
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+    val normalFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            for (uri in uris) {
-                try {
-                    val (name, size, mime) = withContext(Dispatchers.IO) { queryFileMeta(context, uri) }
-                    val target = if (currentPath == "/") "/$name" else "$currentPath/$name"
-                    uploadStatus = "Uploading $name (${formatBytes(size)})..."
-                    uploadProgress = 0f
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.use { stream ->
-                            api.uploadChunked(target, size, System.currentTimeMillis(), mime, stream) { done, total ->
-                                if (total > 0) uploadProgress = done.toFloat() / total.toFloat()
-                            }
-                        } ?: throw IllegalStateException("Cannot read selected file")
-                    }
-                    onNotify("Uploaded $name")
-                } catch (e: Exception) {
-                    onNotify("Upload failed: ${e.message}")
+            val jobs = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    try {
+                        val (name, size, mime) = queryFileMeta(context, uri)
+                        val target = if (currentPath == "/") "/$name" else "$currentPath/$name"
+                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = false, allowMobileData = !prefs.wifiOnly)
+                    } catch (_: Exception) { null }
                 }
             }
-            uploadStatus = null
-            reload(currentPath)
+            TransferManager.enqueueUploads(context, jobs, urgent = false, allowMobileData = !prefs.wifiOnly)
+            onNotify("Queued ${jobs.size} file(s)")
         }
     }
+
+    val urgentFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val allowMob = urgentAllowMobile
+        scope.launch {
+            val jobs = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    try {
+                        val (name, size, mime) = queryFileMeta(context, uri)
+                        val target = if (currentPath == "/") "/$name" else "$currentPath/$name"
+                        UploadJob(uri, target, name, size, System.currentTimeMillis(), mime, urgent = true, allowMobileData = allowMob)
+                    } catch (_: Exception) { null }
+                }
+            }
+            TransferManager.enqueueUploads(context, jobs, urgent = true, allowMobileData = allowMob)
+            onNotify("⚡ Queued ${jobs.size} URGENT file(s)")
+        }
+    }
+
+    val displayed = remember(entries, sortMode) { sortEntriesList(entries, sortMode) }
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             OutlinedTextField(
                 value = searchQuery,
@@ -217,17 +305,84 @@ fun DriveExplorerTab(
                 modifier = Modifier.weight(1f)
             )
             Button(onClick = { reload(currentPath) }) { Text("Go") }
-            IconButton(onClick = { showNewFolder = true }) {
-                Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder")
+            Box {
+                IconButton(onClick = { showSortMenu = true }) {
+                    Icon(Icons.Default.Sort, contentDescription = "Sort")
+                }
+                DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                    listOf(
+                        "name_asc" to "Name (A → Z)",
+                        "name_desc" to "Name (Z → A)",
+                        "date_desc" to "Date (Newest)",
+                        "date_asc" to "Date (Oldest)",
+                        "type_asc" to "File Type",
+                        "size_desc" to "Size (Largest)"
+                    ).forEach { (key, label) ->
+                        DropdownMenuItem(
+                            text = { Text((if (sortMode == key) "✓ " else "") + label) },
+                            onClick = {
+                                sortMode = key
+                                prefs.sortMode = key
+                                showSortMenu = false
+                            }
+                        )
+                    }
+                }
             }
-            Button(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+            IconButton(onClick = {
+                gridView = !gridView
+                prefs.gridView = gridView
+            }) {
+                Icon(
+                    if (gridView) Icons.Default.ViewAgenda else Icons.Default.GridView,
+                    contentDescription = "Toggle Grid/List"
+                )
+            }
+            if (prefs.hasPin()) {
+                IconButton(onClick = onLockNow) {
+                    Icon(Icons.Default.Lock, contentDescription = "Lock App", tint = Color(0xFFFBBF24))
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Button(onClick = { normalFilePicker.launch(arrayOf("*/*")) }) {
                 Icon(Icons.Default.CloudUpload, contentDescription = null)
                 Spacer(Modifier.width(4.dp))
                 Text("Upload")
             }
+            OutlinedButton(
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFBBF24)),
+                onClick = { showUrgentPrompt = true }
+            ) {
+                Icon(Icons.Default.Bolt, contentDescription = null)
+                Spacer(Modifier.width(2.dp))
+                Text("Urgent Push")
+            }
+            OutlinedButton(onClick = { showNewFolder = true }) {
+                Icon(Icons.Default.CreateNewFolder, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text("Folder")
+            }
+            OutlinedButton(onClick = {
+                showSharesManager = true
+                scope.launch {
+                    try {
+                        activeShares = withContext(Dispatchers.IO) { api.listShares() }
+                    } catch (_: Exception) {}
+                }
+            }) {
+                Icon(Icons.Default.Share, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text("Shared")
+            }
         }
-
-        Spacer(Modifier.height(8.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -235,10 +390,7 @@ fun DriveExplorerTab(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (currentPath != "/") {
-                IconButton(onClick = {
-                    val parent = currentPath.substringBeforeLast('/').ifBlank { "/" }
-                    reload(parent)
-                }) {
+                IconButton(onClick = { reload(currentPath.substringBeforeLast('/').ifBlank { "/" }) }) {
                     Icon(Icons.Default.ArrowUpward, contentDescription = "Up")
                 }
             }
@@ -263,246 +415,386 @@ fun DriveExplorerTab(
             }
         }
 
-        if (loading) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
-        }
-        if (uploadStatus != null) {
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
-            ) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Text(uploadStatus!!, style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(4.dp))
-                    LinearProgressIndicator(progress = { uploadProgress }, modifier = Modifier.fillMaxWidth())
+        if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
+        LiveTransferBanner()
+
+        fun onEntryClick(entry: DriveEntry) {
+            if (entry.isDir) {
+                searchQuery = ""
+                reload(entry.path)
+            } else {
+                scope.launch {
+                    try {
+                        val signed = withContext(Dispatchers.IO) { api.signUrls(entry.path) }
+                        viewerData = entry to signed
+                    } catch (e: Exception) {
+                        onNotify(e.message ?: "Failed to open")
+                    }
                 }
             }
         }
 
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            items(entries, key = { it.path }) { entry ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            if (entry.isDir) {
-                                searchQuery = ""
-                                reload(entry.path)
-                            } else {
+        fun triggerSave(entry: DriveEntry) {
+            scope.launch {
+                try {
+                    val signed = withContext(Dispatchers.IO) { api.signUrls(entry.path) }
+                    TransferManager.enqueueDownload(context, signed.downloadUrl, entry.name, "TeleCloud", entry.mime, entry.size)
+                    onNotify("Downloading ${entry.name}...")
+                } catch (e: Exception) {
+                    onNotify("Save failed: ${e.message}")
+                }
+            }
+        }
+
+        if (gridView) {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(148.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                gridItems(displayed, key = { it.path }) { entry ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth().clickable { onEntryClick(entry) },
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                iconForEntry(entry),
+                                contentDescription = null,
+                                tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                modifier = Modifier.size(38.dp)
+                            )
+                            Text(
+                                entry.name + if (entry.encrypted) " 🔒" else "",
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                if (entry.isDir) "Folder" else formatBytes(entry.size),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF94A3B8)
+                            )
+                            Row(horizontalArrangement = Arrangement.Center) {
+                                IconButton(onClick = { shareEntry = entry }) {
+                                    Icon(Icons.Default.Share, contentDescription = "Share")
+                                }
+                                IconButton(onClick = { activeActionEntry = entry }) {
+                                    Icon(Icons.Default.DriveFileMove, contentDescription = "More")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(displayed, key = { it.path }) { entry ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth().clickable { onEntryClick(entry) },
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                iconForEntry(entry),
+                                contentDescription = null,
+                                tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.name + if (entry.encrypted) " 🔒" else "",
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (entry.isDir) "Folder" else "${formatBytes(entry.size)} • ${Date(entry.mtime).let { SimpleDateFormat("MMM d", Locale.US).format(it) }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                            if (!entry.isDir) {
+                                IconButton(onClick = { triggerSave(entry) }) {
+                                    Icon(Icons.Default.Download, contentDescription = "Save")
+                                }
+                            }
+                            IconButton(onClick = { shareEntry = entry }) {
+                                Icon(Icons.Default.Share, contentDescription = "Share")
+                            }
+                            IconButton(onClick = { activeActionEntry = entry }) {
+                                Icon(Icons.Default.DriveFileMove, contentDescription = "Actions")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showUrgentPrompt) {
+            AlertDialog(
+                onDismissRequest = { showUrgentPrompt = false },
+                title = { Text("⚡ Urgent Priority Upload") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Selected file(s) jump ahead of all queued sync items and upload to $currentPath.")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(checked = urgentAllowMobile, onCheckedChange = { urgentAllowMobile = it })
+                            Spacer(Modifier.width(8.dp))
+                            Text("Allow Mobile Data (bypass Wi-Fi only)")
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        showUrgentPrompt = false
+                        urgentFilePicker.launch(arrayOf("*/*"))
+                    }) { Text("Pick File(s)") }
+                },
+                dismissButton = { TextButton(onClick = { showUrgentPrompt = false }) { Text("Cancel") } }
+            )
+        }
+
+        if (showNewFolder) {
+            AlertDialog(
+                onDismissRequest = { showNewFolder = false },
+                title = { Text("Create New Folder") },
+                text = {
+                    OutlinedTextField(
+                        value = newFolderName,
+                        onValueChange = { newFolderName = it },
+                        label = { Text("Folder name") },
+                        singleLine = true
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val clean = newFolderName.replace("/", "").replace("\\", "").trim()
+                        if (clean.isNotBlank()) {
+                            val dest = if (currentPath == "/") "/$clean" else "$currentPath/$clean"
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { api.mkdir(dest) }
+                                    newFolderName = ""
+                                    showNewFolder = false
+                                    reload(currentPath)
+                                } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                            }
+                        }
+                    }) { Text("Create") }
+                },
+                dismissButton = { TextButton(onClick = { showNewFolder = false }) { Text("Cancel") } }
+            )
+        }
+
+        activeActionEntry?.let { entry ->
+            AlertDialog(
+                onDismissRequest = { activeActionEntry = null },
+                title = { Text(entry.name) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!entry.isDir) {
+                            Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                                activeActionEntry = null
                                 scope.launch {
                                     try {
                                         val signed = withContext(Dispatchers.IO) { api.signUrls(entry.path) }
                                         viewerData = entry to signed
-                                    } catch (e: Exception) {
-                                        onNotify(e.message ?: "Failed to open")
+                                    } catch (e: Exception) { onNotify(e.message ?: "Error") }
+                                }
+                            }) { Text("Open Directly (No Download)") }
+                        }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                            activeActionEntry = null
+                            shareEntry = entry
+                        }) { Text("Share Public Link (View-Only / Download)") }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                            activeActionEntry = null
+                            moveDestPath = entry.path
+                            moveEntry = entry
+                        }) { Text("Move / Rename") }
+                        if (entry.path != "/Encrypted") {
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
+                                onClick = {
+                                    activeActionEntry = null
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { api.delete(entry.path) }
+                                            onNotify("Deleted ${entry.name}")
+                                            reload(currentPath)
+                                        } catch (e: Exception) { onNotify(e.message ?: "Delete failed") }
                                     }
                                 }
-                            }
-                        },
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val icon = when {
-                            entry.isDir && entry.path == "/Encrypted" -> Icons.Default.Lock
-                            entry.isDir -> Icons.Default.Folder
-                            entry.ext in SyncRule.VIDEO_EXTS -> Icons.Default.Movie
-                            entry.ext in SyncRule.IMAGE_EXTS -> Icons.Default.Image
-                            entry.ext in SyncRule.AUDIO_EXTS -> Icons.Default.MusicNote
-                            else -> Icons.Default.Description
-                        }
-                        Icon(
-                            icon,
-                            contentDescription = null,
-                            tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8)
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = entry.name + if (entry.encrypted) " 🔒" else "",
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (entry.isDir) "Folder" else formatBytes(entry.size),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF94A3B8)
-                            )
-                        }
-                        if (!entry.isDir) {
-                            IconButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        uploadStatus = "Saving ${entry.name}..."
-                                        val signed = withContext(Dispatchers.IO) { api.signUrls(entry.path) }
-                                        withContext(Dispatchers.IO) {
-                                            downloadUrlToDownloads(
-                                                context, api, signed.downloadUrl,
-                                                entry.name, "TeleCloud", entry.mime
-                                            ) { done, tot ->
-                                                if (tot > 0) uploadProgress = done.toFloat() / tot.toFloat()
-                                            }
-                                        }
-                                        onNotify("Saved to Downloads/TeleCloud/${entry.name}")
-                                    } catch (e: Exception) {
-                                        onNotify("Save failed: ${e.message}")
-                                    } finally {
-                                        uploadStatus = null
-                                    }
-                                }
-                            }) {
-                                Icon(Icons.Default.Download, contentDescription = "Save to device")
-                            }
-                        }
-                        IconButton(onClick = { activeActionEntry = entry }) {
-                            Icon(Icons.Default.DriveFileMove, contentDescription = "Actions")
+                            ) { Text("Delete") }
                         }
                     }
-                }
-            }
+                },
+                confirmButton = { TextButton(onClick = { activeActionEntry = null }) { Text("Close") } }
+            )
         }
-    }
 
-    if (showNewFolder) {
-        AlertDialog(
-            onDismissRequest = { showNewFolder = false },
-            title = { Text("Create New Folder") },
-            text = {
-                OutlinedTextField(
-                    value = newFolderName,
-                    onValueChange = { newFolderName = it },
-                    label = { Text("Folder name") },
-                    singleLine = true
-                )
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val clean = newFolderName.replace("/", "").replace("\\", "").trim()
-                    if (clean.isNotBlank()) {
-                        val dest = if (currentPath == "/") "/$clean" else "$currentPath/$clean"
+        moveEntry?.let { entry ->
+            AlertDialog(
+                onDismissRequest = { moveEntry = null },
+                title = { Text("Move / Rename") },
+                text = {
+                    OutlinedTextField(
+                        value = moveDestPath,
+                        onValueChange = { moveDestPath = it },
+                        label = { Text("Destination full path") },
+                        singleLine = true
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = {
                         scope.launch {
                             try {
-                                withContext(Dispatchers.IO) { api.mkdir(dest) }
-                                newFolderName = ""
-                                showNewFolder = false
+                                withContext(Dispatchers.IO) { api.move(entry.path, moveDestPath) }
+                                moveEntry = null
                                 reload(currentPath)
-                            } catch (e: Exception) {
-                                onNotify(e.message ?: "Failed")
+                            } catch (e: Exception) { onNotify(e.message ?: "Move failed") }
+                        }
+                    }) { Text("Apply") }
+                },
+                dismissButton = { TextButton(onClick = { moveEntry = null }) { Text("Cancel") } }
+            )
+        }
+
+        shareEntry?.let { entry ->
+            var allowDownload by remember { mutableStateOf(false) }
+            var expiryHrs by remember { mutableIntStateOf(0) }
+            var sharePass by remember { mutableStateOf("") }
+            var createdUrl by remember { mutableStateOf<String?>(null) }
+
+            AlertDialog(
+                onDismissRequest = { shareEntry = null },
+                title = { Text("Share ${entry.name}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Permission:", fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(selected = !allowDownload, onClick = { allowDownload = false }, label = { Text("View Only") })
+                            FilterChip(selected = allowDownload, onClick = { allowDownload = true }, label = { Text("View + Download") })
+                        }
+                        Text("Expires:", fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0 to "Never", 24 to "24h", 168 to "7d", 720 to "30d").forEach { (h, lbl) ->
+                                FilterChip(selected = expiryHrs == h, onClick = { expiryHrs = h }, label = { Text(lbl) })
+                            }
+                        }
+                        OutlinedTextField(
+                            value = sharePass,
+                            onValueChange = { sharePass = it },
+                            label = { Text("Optional share password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true
+                        )
+                        if (createdUrl != null) {
+                            Text(createdUrl!!, color = Color(0xFF38BDF8), style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(onClick = {
+                                clipboard.setText(AnnotatedString(createdUrl!!))
+                                onNotify("Public share link copied!")
+                            }) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Copy Link")
                             }
                         }
                     }
-                }) { Text("Create") }
-            },
-            dismissButton = { TextButton(onClick = { showNewFolder = false }) { Text("Cancel") } }
-        )
-    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        scope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) {
+                                    api.createShare(entry.path, allowDownload, expiryHrs, sharePass)
+                                }
+                                createdUrl = res.shareUrl
+                                clipboard.setText(AnnotatedString(res.shareUrl))
+                                onNotify("Link created & copied!")
+                            } catch (e: Exception) { onNotify(e.message ?: "Share failed") }
+                        }
+                    }) { Text("Create Link") }
+                },
+                dismissButton = { TextButton(onClick = { shareEntry = null }) { Text("Done") } }
+            )
+        }
 
-    activeActionEntry?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { activeActionEntry = null },
-            title = { Text(entry.name) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!entry.isDir) {
-                        Button(modifier = Modifier.fillMaxWidth(), onClick = {
-                            activeActionEntry = null
-                            scope.launch {
-                                try {
-                                    val signed = withContext(Dispatchers.IO) { api.signUrls(entry.path) }
-                                    viewerData = entry to signed
-                                } catch (e: Exception) { onNotify(e.message ?: "Error") }
-                            }
-                        }) { Text("Open Directly (No Download)") }
-                    }
-                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
-                        activeActionEntry = null
-                        moveDestPath = entry.path
-                        moveEntry = entry
-                    }) { Text("Move / Rename") }
-                    if (entry.path != "/Encrypted") {
-                        OutlinedButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
-                            onClick = {
-                                activeActionEntry = null
-                                scope.launch {
-                                    try {
-                                        withContext(Dispatchers.IO) { api.delete(entry.path) }
-                                        onNotify("Deleted ${entry.name}")
-                                        reload(currentPath)
-                                    } catch (e: Exception) { onNotify(e.message ?: "Delete failed") }
+        if (showSharesManager) {
+            AlertDialog(
+                onDismissRequest = { showSharesManager = false },
+                title = { Text("Active Public Share Links") },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (activeShares.isEmpty()) {
+                            Text("No public share links yet.", color = Color(0xFF94A3B8))
+                        } else {
+                            activeShares.forEach { s ->
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(s.label, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            (if (s.allowDownload) "View + Download" else "View Only") +
+                                                if (s.hasPassword) " • 🔒" else "",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color(0xFF94A3B8)
+                                        )
+                                    }
+                                    IconButton(onClick = {
+                                        clipboard.setText(AnnotatedString(s.shareUrl))
+                                        onNotify("Link copied")
+                                    }) { Icon(Icons.Default.ContentCopy, contentDescription = "Copy") }
+                                    IconButton(onClick = {
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) { api.revokeShare(s.token) }
+                                            activeShares = activeShares.filterNot { it.token == s.token }
+                                            onNotify("Revoked share")
+                                        }
+                                    }) { Icon(Icons.Default.Delete, contentDescription = "Revoke", tint = Color(0xFFFCA5A5)) }
                                 }
                             }
-                        ) { Text("Delete") }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { activeActionEntry = null }) { Text("Close") } }
-        )
-    }
-
-    moveEntry?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { moveEntry = null },
-            title = { Text("Move / Rename") },
-            text = {
-                OutlinedTextField(
-                    value = moveDestPath,
-                    onValueChange = { moveDestPath = it },
-                    label = { Text("Destination full path") },
-                    singleLine = true
-                )
-            },
-            confirmButton = {
-                Button(onClick = {
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { api.move(entry.path, moveDestPath) }
-                            moveEntry = null
-                            reload(currentPath)
-                        } catch (e: Exception) {
-                            onNotify(e.message ?: "Move failed")
                         }
                     }
-                }) { Text("Apply") }
-            },
-            dismissButton = { TextButton(onClick = { moveEntry = null }) { Text("Cancel") } }
-        )
-    }
+                },
+                confirmButton = { TextButton(onClick = { showSharesManager = false }) { Text("Close") } }
+            )
+        }
 
-    viewerData?.let { (entry, signed) ->
-        ZeroDownloadViewerDialog(
-            entry = entry,
-            signed = signed,
-            onSaveToDevice = {
-                scope.launch {
-                    try {
-                        uploadStatus = "Saving ${entry.name}..."
-                        withContext(Dispatchers.IO) {
-                            downloadUrlToDownloads(
-                                context, api, signed.downloadUrl,
-                                entry.name, "TeleCloud", entry.mime
-                            ) { done, tot ->
-                                if (tot > 0) uploadProgress = done.toFloat() / tot.toFloat()
-                            }
-                        }
-                        onNotify("Saved to Downloads/TeleCloud/${entry.name}")
-                    } catch (e: Exception) {
-                        onNotify("Save failed: ${e.message}")
-                    } finally {
-                        uploadStatus = null
-                    }
-                }
-            },
-            onDismiss = { viewerData = null }
-        )
+        viewerData?.let { (entry, signed) ->
+            ZeroDownloadViewerDialog(
+                entry = entry,
+                signed = signed,
+                onSaveToDevice = { triggerSave(entry) },
+                onDismiss = { viewerData = null }
+            )
+        }
     }
+}
+
+private fun iconForEntry(entry: DriveEntry) = when {
+    entry.isDir && entry.path == "/Encrypted" -> Icons.Default.Lock
+    entry.isDir -> Icons.Default.Folder
+    entry.ext in SyncRule.VIDEO_EXTS -> Icons.Default.Movie
+    entry.ext in SyncRule.IMAGE_EXTS -> Icons.Default.Image
+    entry.ext in SyncRule.AUDIO_EXTS -> Icons.Default.MusicNote
+    else -> Icons.Default.Description
 }
 
 @Composable
@@ -516,7 +808,17 @@ fun AutoSyncTab(
     var rules by remember { mutableStateOf(prefs.getSyncRules()) }
     var wifiOnly by remember { mutableStateOf(prefs.wifiOnly) }
     var chargingOnly by remember { mutableStateOf(prefs.chargingOnly) }
-    var intervalMin by remember { mutableStateOf(prefs.syncIntervalMinutes) }
+    var allowMobileNow by remember { mutableStateOf(false) }
+
+    var scheduleMode by remember { mutableStateOf(prefs.scheduleMode) }
+    var intervalMin by remember { mutableIntStateOf(prefs.syncIntervalMinutes) }
+    var schedHour by remember { mutableIntStateOf(prefs.scheduleHour) }
+    var schedMin by remember { mutableIntStateOf(prefs.scheduleMinute) }
+    var schedDays by remember {
+        mutableStateOf(
+            prefs.scheduleDaysCsv.split(',').mapNotNull { it.trim().toIntOrNull() }.toSet().ifEmpty { setOf(Calendar.SUNDAY) }
+        )
+    }
     var syncSummary by remember { mutableStateOf(prefs.lastSyncSummary) }
 
     var showAddRule by remember { mutableStateOf(false) }
@@ -534,10 +836,7 @@ fun AutoSyncTab(
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: Exception) {}
             val doc = DocumentFile.fromTreeUri(context, uri)
             val label = doc?.name ?: "Folder"
@@ -547,102 +846,156 @@ fun AutoSyncTab(
         }
     }
 
+    fun applySchedule() {
+        prefs.scheduleMode = scheduleMode
+        prefs.syncIntervalMinutes = intervalMin
+        prefs.scheduleHour = schedHour
+        prefs.scheduleMinute = schedMin
+        prefs.scheduleDaysCsv = schedDays.sorted().joinToString(",")
+        SyncScheduler.scheduleConfigured(context)
+    }
+
     fun saveRules(next: List<SyncRule>) {
         rules = next
         prefs.saveSyncRules(next)
-        SyncScheduler.schedulePeriodic(context)
+        SyncScheduler.scheduleConfigured(context)
     }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(14.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        LiveTransferBanner()
+
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Automatic Selective Folder Sync", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("Automatic & Scheduled Backup", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text("Last run: $syncSummary", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Text("Wi-Fi only")
-                    Switch(checked = wifiOnly, onCheckedChange = {
-                        wifiOnly = it; prefs.wifiOnly = it; SyncScheduler.schedulePeriodic(context)
-                    })
+                    Switch(checked = wifiOnly, onCheckedChange = { wifiOnly = it; prefs.wifiOnly = it; applySchedule() })
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Text("Only while charging")
-                    Switch(checked = chargingOnly, onCheckedChange = {
-                        chargingOnly = it; prefs.chargingOnly = it; SyncScheduler.schedulePeriodic(context)
-                    })
+                    Switch(checked = chargingOnly, onCheckedChange = { chargingOnly = it; prefs.chargingOnly = it; applySchedule() })
                 }
 
-                Text("Sync Interval", style = MaterialTheme.typography.labelMedium)
+                Text("Backup Schedule Mode", style = MaterialTheme.typography.labelMedium, color = Color(0xFF38BDF8))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(15 to "15m", 60 to "1h", 360 to "6h").forEach { (m, label) ->
+                    listOf("interval" to "Periodic", "daily" to "Daily Time", "weekly" to "Specific Days").forEach { (m, lbl) ->
                         FilterChip(
-                            selected = intervalMin == m,
-                            onClick = { intervalMin = m; prefs.syncIntervalMinutes = m; SyncScheduler.schedulePeriodic(context) },
-                            label = { Text(label) }
+                            selected = scheduleMode == m,
+                            onClick = { scheduleMode = m; applySchedule() },
+                            label = { Text(lbl) }
                         )
                     }
                 }
 
+                if (scheduleMode == "interval") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(15 to "15m", 60 to "1h", 360 to "6h").forEach { (m, label) ->
+                            FilterChip(
+                                selected = intervalMin == m,
+                                onClick = { intervalMin = m; applySchedule() },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                } else {
+                    Text("Scheduled Time (24h — e.g. 02:00 night):", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        listOf(0 to "00:00", 2 to "02:00", 4 to "04:00", 12 to "12:00", 22 to "22:00", 23 to "23:00").forEach { (h, lbl) ->
+                            FilterChip(
+                                selected = schedHour == h && schedMin == 0,
+                                onClick = { schedHour = h; schedMin = 0; applySchedule() },
+                                label = { Text(lbl) }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(onClick = { schedHour = (schedHour + 23) % 24; applySchedule() }) { Text("-1h") }
+                        Text(String.format(Locale.US, "%02d:%02d", schedHour, schedMin), fontWeight = FontWeight.Bold)
+                        OutlinedButton(onClick = { schedHour = (schedHour + 1) % 24; applySchedule() }) { Text("+1h") }
+                        OutlinedButton(onClick = { schedMin = (schedMin + 15) % 60; applySchedule() }) { Text("+15m") }
+                    }
+
+                    if (scheduleMode == "weekly") {
+                        val dayList = listOf(
+                            Calendar.SUNDAY to "Sun",
+                            Calendar.MONDAY to "Mon",
+                            Calendar.TUESDAY to "Tue",
+                            Calendar.WEDNESDAY to "Wed",
+                            Calendar.THURSDAY to "Thu",
+                            Calendar.FRIDAY to "Fri",
+                            Calendar.SATURDAY to "Sat"
+                        )
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            dayList.forEach { (calDay, lbl) ->
+                                FilterChip(
+                                    selected = calDay in schedDays,
+                                    onClick = {
+                                        val next = if (calDay in schedDays && schedDays.size > 1) schedDays - calDay else schedDays + calDay
+                                        schedDays = next
+                                        applySchedule()
+                                    },
+                                    label = { Text(lbl) }
+                                )
+                            }
+                        }
+                    }
+                    val nextDelayMs = SyncScheduler.computeNextDelayMs(scheduleMode, schedHour, schedMin, schedDays.joinToString(","))
+                    val nextDate = SimpleDateFormat("EEE MMM d HH:mm", Locale.US).format(Date(System.currentTimeMillis() + nextDelayMs))
+                    Text("Next run: $nextDate", style = MaterialTheme.typography.bodySmall, color = Color(0xFF4ADE80))
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = allowMobileNow, onCheckedChange = { allowMobileNow = it })
+                    Text("Allow Mobile Data for Sync All Now", style = MaterialTheme.typography.bodySmall)
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(modifier = Modifier.weight(1f), onClick = {
-                        SyncScheduler.runNow(context)
-                        onNotify("Background folder sync started!")
-                        syncSummary = "Sync queued..."
+                        SyncScheduler.runNow(context, allowMobileData = allowMobileNow)
+                        onNotify("Sync started immediately!")
+                        syncSummary = "Syncing in foreground..."
                     }) {
                         Icon(Icons.Default.Sync, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text("Sync All Now")
                     }
-                    OutlinedButton(onClick = { showAddRule = true }) {
-                        Text("+ Add Folder")
-                    }
+                    OutlinedButton(onClick = { showAddRule = true }) { Text("+ Add Folder") }
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
                     TextButton(onClick = {
                         try {
-                            val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}"))
-                            context.startActivity(i)
+                            context.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}")))
                         } catch (_: Exception) {}
-                    }) {
-                        Text("Optional: Grant All Files Access for full folder reading")
-                    }
+                    }) { Text("Optional: Grant All Files Access for full folder reading") }
                 }
             }
         }
 
         if (rules.isEmpty()) {
-            Text(
-                "No folders configured yet. Tap '+ Add Folder' to pick e.g. DCIM/Camera or Documents and choose exact file types to auto-upload.",
-                color = Color(0xFF94A3B8)
-            )
+            Text("No folders configured yet. Tap '+ Add Folder' to pick DCIM/Camera or Documents.", color = Color(0xFF94A3B8))
         } else {
             rules.forEach { rule ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(rule.name, fontWeight = FontWeight.Bold)
-                                Text("→ ${rule.remoteFolder}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
-                                Text("Types: ${rule.summaryTypes()}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-                                Text("Synced files tracked: ${db.countForRule(rule.id)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-                            }
-                            Switch(checked = rule.enabled, onCheckedChange = { en ->
-                                saveRules(rules.map { if (it.id == rule.id) it.copy(enabled = en) else it })
-                            })
-                            IconButton(onClick = {
-                                db.clearRule(rule.id)
-                                saveRules(rules.filterNot { it.id == rule.id })
-                            }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Remove", tint = Color(0xFFFCA5A5))
-                            }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(rule.name, fontWeight = FontWeight.Bold)
+                            Text("→ ${rule.remoteFolder}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
+                            Text("Types: ${rule.summaryTypes()}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            Text("Tracked: ${db.countForRule(rule.id)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                         }
+                        Switch(checked = rule.enabled, onCheckedChange = { en ->
+                            saveRules(rules.map { if (it.id == rule.id) it.copy(enabled = en) else it })
+                        })
+                        IconButton(onClick = {
+                            db.clearRule(rule.id)
+                            saveRules(rules.filterNot { it.id == rule.id })
+                        }) { Icon(Icons.Default.Delete, contentDescription = "Remove", tint = Color(0xFFFCA5A5)) }
                     }
                 }
             }
@@ -658,38 +1011,22 @@ fun AutoSyncTab(
                     OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { folderPicker.launch(null) }) {
                         Text(if (pickedFolderName.isBlank()) "1. Pick Local Phone Folder" else "Local: $pickedFolderName")
                     }
-                    OutlinedTextField(
-                        value = targetRemote,
-                        onValueChange = { targetRemote = it },
-                        label = { Text("2. Target Cloud Folder") },
-                        singleLine = true
-                    )
-                    Text("3. Select File Formats to Auto-Upload:", fontWeight = FontWeight.SemiBold)
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fImages, onCheckedChange = { fImages = it }); Text("Images (jpg, png, heic, webp)") }
+                    OutlinedTextField(value = targetRemote, onValueChange = { targetRemote = it }, label = { Text("2. Target Cloud Folder") }, singleLine = true)
+                    Text("3. Select File Formats:", fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fImages, onCheckedChange = { fImages = it }); Text("Images (jpg, png, heic)") }
                     Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fVideos, onCheckedChange = { fVideos = it }); Text("Videos (mp4, mkv, mov)") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fDocs, onCheckedChange = { fDocs = it }); Text("Documents (pdf, docx, xlsx, txt)") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fAudio, onCheckedChange = { fAudio = it }); Text("Audio (mp3, m4a, flac)") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fArchives, onCheckedChange = { fArchives = it }); Text("Archives & APKs (zip, 7z, apk)") }
-                    OutlinedTextField(
-                        value = customExts,
-                        onValueChange = { customExts = it },
-                        label = { Text("Custom extensions (e.g. pdf,jpg)") },
-                        singleLine = true
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = incSubfolders, onCheckedChange = { incSubfolders = it })
-                        Text("Include subfolders")
-                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fDocs, onCheckedChange = { fDocs = it }); Text("Documents (pdf, docx, xlsx)") }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fAudio, onCheckedChange = { fAudio = it }); Text("Audio (mp3, flac)") }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = fArchives, onCheckedChange = { fArchives = it }); Text("Archives (zip, 7z, apk)") }
+                    OutlinedTextField(value = customExts, onValueChange = { customExts = it }, label = { Text("Custom exts (e.g. raw,psd)") }, singleLine = true)
+                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = incSubfolders, onCheckedChange = { incSubfolders = it }); Text("Include subfolders") }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    if (pickedTreeUri.isBlank()) {
-                        onNotify("Please pick a local folder first")
-                        return@Button
-                    }
+                    if (pickedTreeUri.isBlank()) { onNotify("Pick a local folder first"); return@Button }
                     val cleanRemote = "/" + targetRemote.trim().trim('/')
-                    val rule = SyncRule(
+                    saveRules(rules + SyncRule(
                         id = UUID.randomUUID().toString(),
                         name = pickedFolderName.ifBlank { "Folder" },
                         treeUri = pickedTreeUri,
@@ -702,8 +1039,7 @@ fun AutoSyncTab(
                         syncAudio = fAudio,
                         syncArchives = fArchives,
                         customExtensions = customExts
-                    )
-                    saveRules(rules + rule)
+                    ))
                     showAddRule = false
                     pickedTreeUri = ""
                     pickedFolderName = ""
@@ -720,6 +1056,7 @@ fun BackupAndSettingsTab(
     api: ApiClient,
     prefs: AppPrefs,
     onNotify: (String) -> Unit,
+    onLockNow: () -> Unit,
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
@@ -730,10 +1067,26 @@ fun BackupAndSettingsTab(
     var exportRoot by remember { mutableStateOf("/") }
     var maxPartBytes by remember { mutableLongStateOf(2147483648L) }
     var splitOversized by remember { mutableStateOf(true) }
+    var expCategories by remember { mutableStateOf(setOf("all")) }
+    var expCustomExts by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<ExportPlan?>(null) }
-    var dlStatus by remember { mutableStateOf<String?>(null) }
+
+    var hasPin by remember { mutableStateOf(prefs.hasPin()) }
+    var bioEnabled by remember { mutableStateOf(prefs.biometricEnabled) }
+    var lockSec by remember { mutableIntStateOf(prefs.autoLockTimeoutSec) }
+    var showPinDialog by remember { mutableStateOf(false) }
+    var pinEntry by remember { mutableStateOf("") }
 
     var vaultPass by remember { mutableStateOf("") }
+    var generatedRecoveryKey by remember { mutableStateOf<String?>(null) }
+    var totpSecret by remember { mutableStateOf<String?>(null) }
+    var totpCodeInput by remember { mutableStateOf("") }
+    var showResetVaultDialog by remember { mutableStateOf(false) }
+
+    var familyUsers by remember { mutableStateOf<List<FamilyUser>>(emptyList()) }
+    var newFamUser by remember { mutableStateOf("") }
+    var newFamPass by remember { mutableStateOf("") }
+
     var tgApiId by remember { mutableStateOf("") }
     var tgApiHash by remember { mutableStateOf("") }
     var tgPhone by remember { mutableStateOf("") }
@@ -745,90 +1098,77 @@ fun BackupAndSettingsTab(
     fun loadStatus() {
         scope.launch {
             try {
-                status = withContext(Dispatchers.IO) { api.getStatus() }
-            } catch (e: Exception) {
-                onNotify(e.message ?: "Could not load status")
-            }
+                val st = withContext(Dispatchers.IO) { api.getStatus() }
+                status = st
+                if (st.role == "admin") {
+                    familyUsers = withContext(Dispatchers.IO) { api.listUsers() }
+                }
+            } catch (e: Exception) { onNotify(e.message ?: "Could not load status") }
         }
     }
 
     LaunchedEffect(Unit) { loadStatus() }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(14.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Bulk Evacuation Card
+        LiveTransferBanner()
+
+        // 1. Selective Bulk Evacuation Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Bulk Evacuation Backup (Size-Capped Parts)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text("Download your full data or a single folder as ZIP parts capped to your chosen file size.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-                OutlinedTextField(
-                    value = exportRoot,
-                    onValueChange = { exportRoot = it },
-                    label = { Text("Folder scope (/ for entire drive)") },
-                    singleLine = true
-                )
+                Text("Bulk & Selective File-Type Evacuation", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                OutlinedTextField(value = exportRoot, onValueChange = { exportRoot = it }, label = { Text("Folder scope (/ for all)") }, singleLine = true)
+                Text("File Types to Include:", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        524288000L to "500 MB",
-                        1073741824L to "1 GB",
-                        2147483648L to "2 GB",
-                        5368709120L to "5 GB",
-                        0L to "Full Data"
-                    ).forEach { (bytes, lbl) ->
+                    listOf("all" to "All Data", "images" to "Images", "videos" to "Videos", "documents" to "Docs", "audio" to "Audio", "archives" to "Archives", "other" to "Other")
+                        .forEach { (key, lbl) ->
+                            FilterChip(
+                                selected = key in expCategories,
+                                onClick = {
+                                    expCategories = if (key == "all") setOf("all")
+                                    else {
+                                        val next = (expCategories - "all")
+                                        val toggled = if (key in next) next - key else next + key
+                                        toggled.ifEmpty { setOf("all") }
+                                    }
+                                },
+                                label = { Text(lbl) }
+                            )
+                        }
+                }
+                OutlinedTextField(value = expCustomExts, onValueChange = { expCustomExts = it }, label = { Text("Custom extensions (optional, e.g. psd,raw)") }, singleLine = true)
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(524288000L to "500 MB", 1073741824L to "1 GB", 2147483648L to "2 GB", 5368709120L to "5 GB", 0L to "Single ZIP").forEach { (bytes, lbl) ->
                         FilterChip(selected = maxPartBytes == bytes, onClick = { maxPartBytes = bytes }, label = { Text(lbl) })
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = splitOversized, onCheckedChange = { splitOversized = it })
-                    Text("Split oversized files into .part001 chunks")
+                    Text("Split oversized files (.part001)")
                 }
                 Button(onClick = {
                     scope.launch {
                         try {
                             val policy = if (splitOversized) "split" else "separate"
-                            plan = withContext(Dispatchers.IO) { api.exportPlan(exportRoot, maxPartBytes, policy) }
-                        } catch (e: Exception) {
-                            onNotify(e.message ?: "Failed to compute backup plan")
-                        }
+                            plan = withContext(Dispatchers.IO) {
+                                api.exportPlan(exportRoot, maxPartBytes, policy, expCategories.toList(), expCustomExts)
+                            }
+                        } catch (e: Exception) { onNotify(e.message ?: "Plan failed") }
                     }
                 }) { Text("Calculate Download Parts") }
-
-                if (dlStatus != null) {
-                    Text(dlStatus!!, color = Color(0xFF38BDF8))
-                }
 
                 plan?.let { p ->
                     Text("${p.totalFiles} files (${formatBytes(p.totalBytes)}) → ${p.partCount} part(s)", fontWeight = FontWeight.SemiBold)
                     p.parts.forEach { part ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Part ${part.partNumber}: ${part.fileCount} items (${formatBytes(part.totalBytes)})")
                             OutlinedButton(onClick = {
-                                scope.launch {
-                                    val fn = if (p.partCount <= 1) "TeleCloud_Full_Backup.zip" else "TeleCloud_Backup_Part_${part.partNumber}_of_${p.partCount}.zip"
-                                    try {
-                                        dlStatus = "Downloading $fn..."
-                                        val url = api.exportDownloadUrl(p.rootPath, p.maxPartBytes, part.partNumber, p.oversizedPolicy)
-                                        withContext(Dispatchers.IO) {
-                                            downloadUrlToDownloads(context, api, url, fn, "TeleCloud_Backups", "application/zip") { done, _ ->
-                                                dlStatus = "Downloading $fn (${formatBytes(done)})..."
-                                            }
-                                        }
-                                        onNotify("Saved Downloads/TeleCloud_Backups/$fn")
-                                    } catch (e: Exception) {
-                                        onNotify("Backup download failed: ${e.message}")
-                                    } finally {
-                                        dlStatus = null
-                                    }
-                                }
+                                val fn = if (p.partCount <= 1) "TeleCloud_Backup.zip" else "TeleCloud_Part_${part.partNumber}_of_${p.partCount}.zip"
+                                val url = api.exportDownloadUrl(p.rootPath, p.maxPartBytes, part.partNumber, p.oversizedPolicy, expCategories.toList(), expCustomExts)
+                                TransferManager.enqueueDownload(context, url, fn, "TeleCloud_Backups", "application/zip", part.totalBytes)
+                                onNotify("Downloading $fn to Downloads/TeleCloud_Backups")
                             }) { Text("Download") }
                         }
                     }
@@ -836,7 +1176,38 @@ fun BackupAndSettingsTab(
             }
         }
 
-        // Encryption Vault Card
+        // 2. App Screen Lock Card
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("App Screen Lock (PIN & Biometrics)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(if (hasPin) "PIN Lock is ACTIVE" else "PIN Lock is Off", color = Color(0xFF94A3B8))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { pinEntry = ""; showPinDialog = true }) {
+                        Text(if (hasPin) "Change PIN" else "Set 4-6 Digit PIN")
+                    }
+                    if (hasPin) {
+                        OutlinedButton(onClick = onLockNow) { Text("Lock Now") }
+                        OutlinedButton(onClick = {
+                            prefs.clearPin(); hasPin = false; bioEnabled = false
+                            onNotify("App Screen Lock disabled")
+                        }) { Text("Disable") }
+                    }
+                }
+                if (hasPin) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text("Unlock with Fingerprint / Biometric")
+                        Switch(checked = bioEnabled, onCheckedChange = { bioEnabled = it; prefs.biometricEnabled = it })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0 to "Immediate", 30 to "30s", 60 to "1m", 300 to "5m").forEach { (sec, lbl) ->
+                            FilterChip(selected = lockSec == sec, onClick = { lockSec = sec; prefs.autoLockTimeoutSec = sec }, label = { Text(lbl) })
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Encryption Vault + Recovery Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Zero-Knowledge AES-256-CTR Vault", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -844,8 +1215,8 @@ fun BackupAndSettingsTab(
                 if (st != null) {
                     Text(
                         if (!st.vaultEnabled) "Status: Not Configured"
-                        else if (st.vaultUnlocked) "Status: Unlocked (${st.encryptionMode} mode)"
-                        else "Status: Locked (${st.encryptionMode} mode)",
+                        else if (st.vaultUnlocked) "Status: Unlocked (${st.encryptionMode})"
+                        else "Status: Locked (${st.encryptionMode})",
                         color = Color(0xFF94A3B8)
                     )
                     OutlinedTextField(
@@ -855,15 +1226,13 @@ fun BackupAndSettingsTab(
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         if (!st.vaultEnabled) {
                             Button(onClick = {
                                 scope.launch {
                                     try {
                                         withContext(Dispatchers.IO) { api.setupVault(vaultPass, "vault") }
-                                        vaultPass = ""
-                                        onNotify("Vault enabled & unlocked")
-                                        loadStatus()
+                                        vaultPass = ""; onNotify("Vault enabled"); loadStatus()
                                     } catch (e: Exception) { onNotify(e.message ?: "Error") }
                                 }
                             }) { Text("Enable Vault") }
@@ -872,9 +1241,7 @@ fun BackupAndSettingsTab(
                                 scope.launch {
                                     try {
                                         withContext(Dispatchers.IO) { api.unlockVault(vaultPass) }
-                                        vaultPass = ""
-                                        onNotify("Vault unlocked")
-                                        loadStatus()
+                                        vaultPass = ""; onNotify("Vault unlocked"); loadStatus()
                                     } catch (e: Exception) { onNotify(e.message ?: "Wrong passphrase") }
                                 }
                             }) { Text("Unlock") }
@@ -882,10 +1249,9 @@ fun BackupAndSettingsTab(
                             OutlinedButton(onClick = {
                                 scope.launch {
                                     withContext(Dispatchers.IO) { api.lockVault() }
-                                    onNotify("Vault locked")
-                                    loadStatus()
+                                    onNotify("Vault locked"); loadStatus()
                                 }
-                            }) { Text("Lock Vault") }
+                            }) { Text("Lock") }
                         }
                         if (st.vaultEnabled) {
                             val nextMode = if (st.encryptionMode == "full") "vault" else "full"
@@ -893,24 +1259,130 @@ fun BackupAndSettingsTab(
                                 scope.launch {
                                     try {
                                         withContext(Dispatchers.IO) { api.setVaultMode(nextMode) }
-                                        onNotify("Switched encryption scope to $nextMode")
-                                        loadStatus()
+                                        onNotify("Mode: $nextMode"); loadStatus()
                                     } catch (e: Exception) { onNotify(e.message ?: "Error") }
                                 }
                             }) { Text("Switch to $nextMode") }
+                            TextButton(onClick = { showResetVaultDialog = true }) { Text("Forgot Passphrase?") }
+                        }
+                    }
+
+                    if (st.vaultEnabled && st.vaultUnlocked) {
+                        Text(
+                            "Recovery: Key=${if (st.recoveryKeyEnabled) "On" else "Off"} • Authenticator=${if (st.totpEnabled) "On" else "Off"} • Telegram OTP=${if (st.telegramOtpEnabled) "On" else "Off"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF38BDF8)
+                        )
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        generatedRecoveryKey = withContext(Dispatchers.IO) { api.generateVaultRecoveryKey() }
+                                        loadStatus()
+                                    } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                                }
+                            }) { Text("Gen 24-Char Key") }
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        val (sec, _) = withContext(Dispatchers.IO) { api.initVaultTotp() }
+                                        totpSecret = sec
+                                    } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                                }
+                            }) { Text("Link Authenticator") }
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        withContext(Dispatchers.IO) { api.setVaultTelegramOtp(!st.telegramOtpEnabled) }
+                                        onNotify(if (!st.telegramOtpEnabled) "Telegram OTP enabled" else "Telegram OTP disabled")
+                                        loadStatus()
+                                    } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                                }
+                            }) { Text(if (st.telegramOtpEnabled) "Disable TG OTP" else "Enable TG OTP") }
+                        }
+                        generatedRecoveryKey?.let { keyStr ->
+                            Text("SAVE OFFLINE: $keyStr", color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(onClick = {
+                                clipboard.setText(AnnotatedString(keyStr)); onNotify("Recovery Key copied")
+                            }) { Text("Copy Recovery Key") }
+                        }
+                        totpSecret?.let { sec ->
+                            Text("Add secret to Authenticator App: $sec", style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(value = totpCodeInput, onValueChange = { totpCodeInput = it }, label = { Text("6-digit code") }, modifier = Modifier.weight(1f), singleLine = true)
+                                Button(onClick = {
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { api.confirmVaultTotp(totpCodeInput) }
+                                            totpSecret = null; totpCodeInput = ""
+                                            onNotify("Authenticator linked!"); loadStatus()
+                                        } catch (e: Exception) { onNotify(e.message ?: "Invalid code") }
+                                    }
+                                }) { Text("Confirm") }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Secondary Telegram Account Card
+        // 4. Family Multi-User Management (Admin Only)
+        if (status?.role == "admin") {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.PersonAdd, contentDescription = null, tint = Color(0xFF38BDF8))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Family Multi-User Accounts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                    Text("Give your sister or family their own private TeleCloud storage & Telegram account on this server.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                    OutlinedTextField(value = newFamUser, onValueChange = { newFamUser = it }, label = { Text("Username (e.g. sister)") }, singleLine = true)
+                    OutlinedTextField(value = newFamPass, onValueChange = { newFamPass = it }, label = { Text("Password (min 8 chars)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    Button(onClick = {
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { api.createUser(newFamUser, newFamPass) }
+                                newFamUser = ""; newFamPass = ""
+                                familyUsers = withContext(Dispatchers.IO) { api.listUsers() }
+                                onNotify("Created family account!")
+                            } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                        }
+                    }) { Text("Create Isolated Account") }
+
+                    familyUsers.forEach { u ->
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${u.username} (${u.role})", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    (if (u.tgAuthorized) "Telegram Linked" else "Telegram Not Linked") + " • ${u.fileCount} files (${formatBytes(u.totalBytes)})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                            if (u.username != "admin") {
+                                IconButton(onClick = {
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { api.deleteUser(u.username) }
+                                            familyUsers = familyUsers.filterNot { it.username == u.username }
+                                            onNotify("Deleted ${u.username}")
+                                        } catch (e: Exception) { onNotify(e.message ?: "Delete failed") }
+                                    }
+                                }) { Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFCA5A5)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Secondary Telegram Account Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Secondary Telegram Storage Account", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(
                     if (status?.tgAuthorized == true) "Connected: ${status?.tgName} (${status?.channelTitle})"
-                    else "Not linked yet. Enter API keys from my.telegram.org or complete setup in the Web Console.",
+                    else "Not linked yet. Enter API keys from my.telegram.org.",
                     color = Color(0xFF94A3B8)
                 )
                 if (status?.tgAuthorized != true) {
@@ -920,50 +1392,37 @@ fun BackupAndSettingsTab(
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { api.saveTgKeys(tgApiId, tgApiHash) }
-                                onNotify("API keys verified!")
-                                loadStatus()
+                                onNotify("API keys verified!"); loadStatus()
                             } catch (e: Exception) { onNotify(e.message ?: "Invalid keys") }
                         }
                     }) { Text("Save API Keys") }
-
                     OutlinedTextField(value = tgPhone, onValueChange = { tgPhone = it }, label = { Text("Phone (+country code)") }, singleLine = true)
                     Button(onClick = {
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { api.sendTgCode(tgPhone) }
-                                showTgCode = true
-                                onNotify("Code sent!")
+                                showTgCode = true; onNotify("Code sent!")
                             } catch (e: Exception) { onNotify(e.message ?: "Error") }
                         }
                     }) { Text("Send Phone Login Code") }
-
                     if (showTgCode) {
                         OutlinedTextField(value = tgCode, onValueChange = { tgCode = it }, label = { Text("Code") }, singleLine = true)
                         Button(onClick = {
                             scope.launch {
                                 try {
                                     val need2fa = withContext(Dispatchers.IO) { api.verifyTgCode(tgCode) }
-                                    if (need2fa) showTg2fa = true
-                                    else { showTgCode = false; onNotify("Telegram connected!"); loadStatus() }
+                                    if (need2fa) showTg2fa = true else { showTgCode = false; onNotify("Connected!"); loadStatus() }
                                 } catch (e: Exception) { onNotify(e.message ?: "Error") }
                             }
                         }) { Text("Verify Code") }
                     }
                     if (showTg2fa) {
-                        OutlinedTextField(
-                            value = tg2fa,
-                            onValueChange = { tg2fa = it },
-                            label = { Text("2FA Password") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true
-                        )
+                        OutlinedTextField(value = tg2fa, onValueChange = { tg2fa = it }, label = { Text("2FA Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
                         Button(onClick = {
                             scope.launch {
                                 try {
                                     withContext(Dispatchers.IO) { api.verifyTg2fa(tg2fa) }
-                                    showTg2fa = false
-                                    onNotify("Telegram connected!")
-                                    loadStatus()
+                                    showTg2fa = false; onNotify("Connected!"); loadStatus()
                                 } catch (e: Exception) { onNotify(e.message ?: "Error") }
                             }
                         }) { Text("Unlock 2FA") }
@@ -972,23 +1431,99 @@ fun BackupAndSettingsTab(
             }
         }
 
-        // WebDAV & Account Card
+        // 6. Share Installer Links, WebDAV & Sign Out
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("WebDAV & Server Info", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("WebDAV, Share Apps & Account (${status?.username ?: prefs.username})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 val dav = status?.webdavUrl ?: "${prefs.serverUrl}/webdav/"
+                val apkLink = "${prefs.serverUrl}/downloads/TeleCloud.apk"
+                val winLink = "${prefs.serverUrl}/downloads/TeleCloud-Windows11-VirtualDrive.zip"
                 Text(dav, style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { clipboard.setText(AnnotatedString(dav)); onNotify("WebDAV copied") }) { Text("Copy WebDAV") }
                     OutlinedButton(onClick = {
-                        clipboard.setText(AnnotatedString(dav))
-                        onNotify("WebDAV URL copied")
-                    }) { Text("Copy WebDAV URL") }
-                    OutlinedButton(
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
-                        onClick = onLogout
-                    ) { Text("Sign Out") }
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, "TeleCloud Drive\nServer: ${prefs.serverUrl}\nAndroid/TV APK: $apkLink\nWindows 11 Virtual Drive: $winLink")
+                        }
+                        context.startActivity(Intent.createChooser(send, "Share TeleCloud Apps & Server Link"))
+                    }) { Text("Share App Links") }
+                    OutlinedButton(onClick = { clipboard.setText(AnnotatedString(winLink)); onNotify("Windows 11 ZIP link copied") }) { Text("Copy PC ZIP Link") }
+                    OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)), onClick = onLogout) { Text("Sign Out") }
                 }
             }
         }
+    }
+
+    if (showPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showPinDialog = false },
+            title = { Text("Set 4-6 Digit Screen Lock PIN") },
+            text = {
+                OutlinedTextField(
+                    value = pinEntry,
+                    onValueChange = { if (it.length <= 6 && it.all { c -> c.isDigit() }) pinEntry = it },
+                    label = { Text("PIN (4-6 digits)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(enabled = pinEntry.length >= 4, onClick = {
+                    prefs.setPin(pinEntry)
+                    hasPin = true
+                    showPinDialog = false
+                    pinEntry = ""
+                    onNotify("App Screen Lock PIN saved!")
+                }) { Text("Save PIN") }
+            },
+            dismissButton = { TextButton(onClick = { showPinDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showResetVaultDialog) {
+        var method by remember { mutableStateOf("recovery_key") }
+        var codeOrKey by remember { mutableStateOf("") }
+        var newVaultPass by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showResetVaultDialog = false },
+            title = { Text("Reset Forgotten Vault Passphrase") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("recovery_key" to "Key", "totp" to "Authenticator", "telegram" to "Telegram", "email" to "Email").forEach { (m, lbl) ->
+                            FilterChip(selected = method == m, onClick = { method = m }, label = { Text(lbl) })
+                        }
+                    }
+                    if (method == "telegram" || method == "email") {
+                        OutlinedButton(onClick = {
+                            scope.launch {
+                                try {
+                                    val dest = withContext(Dispatchers.IO) { api.sendVaultRecoveryOtp(method) }
+                                    onNotify("OTP sent to $dest")
+                                } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                            }
+                        }) { Text("Send 6-Digit OTP") }
+                    }
+                    OutlinedTextField(value = codeOrKey, onValueChange = { codeOrKey = it }, label = { Text("Recovery Key or 6-digit Code") }, singleLine = true)
+                    OutlinedTextField(value = newVaultPass, onValueChange = { newVaultPass = it }, label = { Text("New Vault Passphrase") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { api.resetVaultPassphrase(method, codeOrKey, newVaultPass) }
+                            showResetVaultDialog = false
+                            onNotify("Vault passphrase reset & unlocked!")
+                            loadStatus()
+                        } catch (e: Exception) { onNotify(e.message ?: "Reset failed") }
+                    }
+                }) { Text("Reset & Unlock") }
+            },
+            dismissButton = { TextButton(onClick = { showResetVaultDialog = false }) { Text("Cancel") } }
+        )
     }
 }

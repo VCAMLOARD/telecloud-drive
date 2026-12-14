@@ -2,17 +2,14 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const QRCode = require('qrcode');
 
-const { IndexStore, norm, keyOf, baseOf } = require('./index-store');
+const { norm, keyOf, baseOf } = require('./index-store');
 const { criarCofre, abrirCofre, idChave } = require('./cifra');
-const { ConfigAuth } = require('./auth');
-const { TelegramStorage } = require('./telegram-storage');
-const { ChunkUploadManager } = require('./chunk-upload');
 const { getMime, serveStream, servePreview } = require('./preview');
 const { buildExportPlan, streamExportPart } = require('./zip-stream');
-const { WebDavHandler, MOUNT_PREFIX } = require('./webdav-handler');
+const { MOUNT_PREFIX } = require('./webdav-handler');
+const { WorkspaceManager } = require('./user-context');
 
 const DATA_DIR = path.resolve(process.env.TELECLOUD_DATA_DIR || path.join(__dirname, '..', 'data'));
 const PUBLIC_DIR = path.resolve(path.join(__dirname, '..', 'public'));
@@ -24,84 +21,7 @@ const log = (...args) => {
   console.log(`[${ts}]`, ...args);
 };
 
-const auth = new ConfigAuth(DATA_DIR);
-const cfg = auth.loadOrInit();
-
-const index = new IndexStore(path.join(DATA_DIR, 'indice.json'));
-index.load();
-index.ensureEncryptedFolder();
-
-const storage = new TelegramStorage({
-  apiId: cfg.tgApiId,
-  apiHash: cfg.tgApiHash,
-  session: cfg.tgSession,
-  log,
-});
-
-let cloudBackupTimer = null;
-let lastBackedUpRev = index.rev;
-
-function scheduleIndexBackup() {
-  clearTimeout(cloudBackupTimer);
-  cloudBackupTimer = setTimeout(async () => {
-    try {
-      if (!storage.authorized || !storage.peer) return;
-      if (index.rev === lastBackedUpRev) return;
-      const msgId = await storage.backupIndex(index.toJSON());
-      if (msgId) {
-        lastBackedUpRev = index.rev;
-        cfg.lastBackupMsgId = msgId;
-        auth.save();
-      }
-    } catch (e) {
-      log('Index cloud backup failed:', e.message);
-    }
-  }, 10 * 1000);
-  if (cloudBackupTimer.unref) cloudBackupTimer.unref();
-}
-
-index.onChange = () => scheduleIndexBackup();
-
-async function finalizeTelegramLogin() {
-  cfg.tgSession = storage.sessionString();
-  const ch = await storage.ensureChannel(cfg.tgChannel);
-  cfg.tgChannel = ch;
-  auth.save();
-
-  // Pull cloud index if local index is brand new
-  if (index.stats().files === 0) {
-    try {
-      const remote = await storage.findLatestIndex(0);
-      if (remote && remote.data) {
-        index.fromJSON(remote.data);
-        index.ensureEncryptedFolder();
-        index.saveNow();
-        lastBackedUpRev = index.rev;
-        cfg.lastBackupMsgId = remote.msgId;
-        auth.save();
-        log(`Restored cloud index rev ${index.rev} (${index.stats().files} files)`);
-      }
-    } catch (e) {
-      log('Could not check cloud index:', e.message);
-    }
-  }
-}
-
-const uploads = new ChunkUploadManager({
-  index,
-  storage,
-  auth,
-  log,
-  onIndexChanged: () => scheduleIndexBackup(),
-});
-
-const webdav = new WebDavHandler({
-  index,
-  storage,
-  auth,
-  log,
-  onIndexChanged: () => scheduleIndexBackup(),
-});
+const manager = new WorkspaceManager({ dataDir: DATA_DIR, log });
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -201,44 +121,80 @@ function originOf(req) {
   return `${proto}://${host}`;
 }
 
+function parseListParam(val) {
+  if (Array.isArray(val)) return val.map((v) => String(v).trim()).filter(Boolean);
+  if (!val) return [];
+  return String(val).split(',').map((v) => v.trim()).filter(Boolean);
+}
+
 async function handleApi(req, res, u) {
   const pathname = u.pathname;
+  const adminWs = manager.getWorkspace('admin');
 
   if (req.method === 'GET' && pathname === '/api/health') {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.0.0',
+      version: '1.1.0',
       uptimeSec: Math.round(process.uptime()),
-      tgAuthorized: storage.authorized,
+      tgAuthorized: adminWs.storage.authorized,
+      usersCount: manager.userRecords.size,
     });
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/login') {
     const body = await readJsonBody(req);
-    const loginRes = auth.login(body.username, body.password, auth.getClientIp(req));
+    const ip = adminWs.auth.getClientIp(req);
+    if (adminWs.auth.isRateLimited(ip)) {
+      throw Object.assign(new Error('Too many failed login attempts. Try again in 10 minutes.'), { status: 429 });
+    }
+    const targetWs = manager.getWorkspace(body.username);
+    if (!targetWs) {
+      adminWs.auth.recordFailure(ip);
+      throw Object.assign(new Error('Invalid username or password'), { status: 401 });
+    }
+    let loginRes;
+    try {
+      loginRes = targetWs.auth.login(body.username, body.password, ip);
+    } catch (e) {
+      if (targetWs !== adminWs && e.status === 401) adminWs.auth.recordFailure(ip);
+      throw e;
+    }
+    adminWs.auth.clearFailure(ip);
+    await targetWs.ensureBooted();
     return sendJson(res, 200, {
       ...loginRes,
-      encryptionMode: cfg.encryptionMode || 'vault',
-      vaultEnabled: Boolean(index.meta.vault),
-      vaultUnlocked: Boolean(storage.masterKey),
-      tgAuthorized: storage.authorized,
-      me: storage.meInfo,
-      channel: storage.channelInfo,
+      role: targetWs.role,
+      encryptionMode: targetWs.cfg.encryptionMode || 'vault',
+      vaultEnabled: Boolean(targetWs.index.meta.vault),
+      vaultUnlocked: Boolean(targetWs.storage.masterKey),
+      tgAuthorized: targetWs.storage.authorized,
+      me: targetWs.storage.meInfo,
+      channel: targetWs.storage.channelInfo,
     });
   }
 
-  // Stream / Download / Preview accept signed ?st= or ?token=
+  // Authenticated routes (Bearer token, Basic auth, or signed ?st=/?token= with optional ?u=<user>)
   const streamTarget = u.searchParams.get('path') ? norm(u.searchParams.get('path')) : null;
   const allowSigned = ['/api/stream', '/api/download', '/api/preview', '/api/export/download'].includes(pathname);
-  const authRes = auth.authenticateRequest(req, allowSigned ? (streamTarget || pathname) : null);
+  const authRes = manager.authenticateApiRequest(
+    req,
+    u,
+    allowSigned ? (streamTarget || pathname) : null,
+    allowSigned,
+  );
   if (!authRes.ok) {
     return sendJson(res, authRes.status || 401, { error: authRes.error || 'Unauthorized' });
   }
 
+  const ws = authRes.ws;
+  await ws.ensureBooted();
+  const { auth, cfg, index, storage, uploads, vaultRecovery, shares } = ws;
+
   if (req.method === 'GET' && pathname === '/api/status') {
     return sendJson(res, 200, {
       username: cfg.username,
+      role: ws.role,
       tg: {
         hasCredentials: storage.hasCredentials(),
         apiId: cfg.tgApiId || null,
@@ -252,6 +208,7 @@ async function handleApi(req, res, u) {
         unlocked: Boolean(storage.masterKey),
         encryptionMode: cfg.encryptionMode || 'vault',
         keyId: index.meta.vault?.id || null,
+        recovery: vaultRecovery.getPublicStatus(),
       },
       stats: index.stats(),
       activeUploads: uploads.sessions.size,
@@ -282,6 +239,30 @@ async function handleApi(req, res, u) {
     });
   }
 
+  // ---------- Admin Multi-User Management ----------
+  if (pathname.startsWith('/api/admin/')) {
+    if (ws.role !== 'admin') {
+      return sendJson(res, 403, { error: 'Admin role required' });
+    }
+    if (req.method === 'GET' && pathname === '/api/admin/users') {
+      return sendJson(res, 200, { users: manager.listUsers() });
+    }
+    if (req.method === 'POST' && pathname === '/api/admin/users') {
+      const body = await readJsonBody(req);
+      const created = manager.createUser({ username: body.username, password: body.password });
+      return sendJson(res, 201, {
+        ok: true,
+        user: { username: created.username, role: created.role, createdAt: created.createdAt },
+      });
+    }
+    const delUserMatch = /^\/api\/admin\/users\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+    if (req.method === 'DELETE' && delUserMatch) {
+      await manager.deleteUser(delUserMatch[1], true);
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { error: 'Admin endpoint not found' });
+  }
+
   // ---------- Telegram Secondary Account Auth ----------
   if (req.method === 'POST' && pathname === '/api/tg/credentials') {
     const body = await readJsonBody(req);
@@ -296,7 +277,7 @@ async function handleApi(req, res, u) {
 
   if (req.method === 'POST' && pathname === '/api/tg/qr-start') {
     const state = await storage.startQrLogin(async () => {
-      await finalizeTelegramLogin();
+      await ws.finalizeTelegramLogin();
     });
     return sendJson(res, 200, state);
   }
@@ -319,14 +300,14 @@ async function handleApi(req, res, u) {
   if (req.method === 'POST' && pathname === '/api/tg/phone-verify') {
     const body = await readJsonBody(req);
     const r = await storage.signInCode(body.code);
-    if (!r.needPassword) await finalizeTelegramLogin();
+    if (!r.needPassword) await ws.finalizeTelegramLogin();
     return sendJson(res, 200, { ...r, channel: storage.channelInfo });
   }
 
   if (req.method === 'POST' && pathname === '/api/tg/2fa') {
     const body = await readJsonBody(req);
     const r = await storage.check2faPassword(body.password, async () => {
-      await finalizeTelegramLogin();
+      await ws.finalizeTelegramLogin();
     });
     return sendJson(res, 200, { ...r, channel: storage.channelInfo });
   }
@@ -363,7 +344,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, { ok: true, channel: ch });
   }
 
-  // ---------- Encryption Vault ----------
+  // ---------- Encryption Vault & Recovery ----------
   if (req.method === 'POST' && pathname === '/api/vault/setup') {
     const body = await readJsonBody(req);
     const mode = body.mode === 'full' ? 'full' : 'vault';
@@ -405,6 +386,61 @@ async function handleApi(req, res, u) {
     cfg.encryptionMode = mode;
     auth.save();
     return sendJson(res, 200, { ok: true, encryptionMode: mode });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/vault/recovery/status') {
+    return sendJson(res, 200, vaultRecovery.getPublicStatus());
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/key') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, vaultRecovery.generateRecoveryKeyBackup(body.currentPassword));
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/totp/init') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, await vaultRecovery.initTotpSetup(body.currentPassword));
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/totp/confirm') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, vaultRecovery.confirmTotpSetup(body));
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/telegram') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, vaultRecovery.setTelegramOtp(body));
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/email') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, vaultRecovery.setEmailOtp(body));
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/disable') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, vaultRecovery.disableMethod(body.method));
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/send-otp') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, await vaultRecovery.sendOtpChallenge(body.method));
+  }
+  if (req.method === 'POST' && pathname === '/api/vault/recovery/reset') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, vaultRecovery.resetPassphrase(body));
+  }
+
+  // ---------- Public Share Links (/api/shares) ----------
+  if (req.method === 'GET' && pathname === '/api/shares') {
+    return sendJson(res, 200, { shares: shares.list(originOf(req)) });
+  }
+  if (req.method === 'POST' && pathname === '/api/shares') {
+    const body = await readJsonBody(req);
+    const created = shares.create({
+      targetPath: body.path,
+      allowDownload: Boolean(body.allowDownload),
+      expiresInHours: Number(body.expiresInHours || 0),
+      password: body.password || '',
+    }, originOf(req));
+    return sendJson(res, 201, { ok: true, share: created });
+  }
+  const shareDelMatch = /^\/api\/shares\/([A-Za-z0-9_-]+)$/.exec(pathname);
+  if (req.method === 'DELETE' && shareDelMatch) {
+    return sendJson(res, 200, { ok: shares.revoke(shareDelMatch[1]) });
   }
 
   // ---------- File & Folder Management ----------
@@ -487,7 +523,7 @@ async function handleApi(req, res, u) {
       return sendJson(res, 404, { error: 'File not found' });
     }
     const st = auth.signStreamToken(p);
-    const qp = `path=${encodeURIComponent(p)}&st=${encodeURIComponent(st)}`;
+    const qp = `path=${encodeURIComponent(p)}&st=${encodeURIComponent(st)}&u=${encodeURIComponent(ws.username)}`;
     return sendJson(res, 200, {
       path: p,
       streamToken: st,
@@ -507,6 +543,11 @@ async function handleApi(req, res, u) {
       mime: body.mime,
     });
     return sendJson(res, 201, resInit);
+  }
+
+  const statusMatch = /^\/api\/upload\/([a-f0-9]+)\/status$/.exec(pathname);
+  if (req.method === 'GET' && statusMatch) {
+    return sendJson(res, 200, uploads.getStatus(statusMatch[1]));
   }
 
   const chunkMatch = /^\/api\/upload\/([a-f0-9]+)\/chunk$/.exec(pathname);
@@ -563,18 +604,21 @@ async function handleApi(req, res, u) {
   if (req.method === 'GET' && pathname === '/api/preview') {
     const p = norm(u.searchParams.get('path') || '/');
     const st = u.searchParams.get('st') || auth.signStreamToken(p);
-    const streamUrl = `/api/stream?path=${encodeURIComponent(p)}&st=${encodeURIComponent(st)}`;
-    return await servePreview(req, res, { node: index.get(p), storage, streamUrl });
+    const streamUrl = `/api/stream?path=${encodeURIComponent(p)}&st=${encodeURIComponent(st)}&u=${encodeURIComponent(ws.username)}`;
+    return await servePreview(req, res, { node: index.get(p), storage, streamUrl, allowDownload: true });
   }
 
-  // ---------- Size-Capped Part Evacuation Backup ----------
+  // ---------- Size-Capped & Selective File-Type Bulk Evacuation ----------
   if (req.method === 'POST' && pathname === '/api/export/plan') {
     const body = await readJsonBody(req);
+    const categories = parseListParam(body.categories);
+    const customExtensions = parseListParam(body.customExtensions);
     const plan = buildExportPlan(
       index,
       body.rootPath || '/',
       Number(body.maxPartBytes || 0),
       body.oversizedPolicy === 'separate' ? 'separate' : 'split',
+      { categories, customExtensions },
     );
     return sendJson(res, 200, {
       ...plan,
@@ -592,12 +636,21 @@ async function handleApi(req, res, u) {
     const maxPartBytes = Number(u.searchParams.get('maxPartBytes') || 0);
     const partNumber = Number(u.searchParams.get('partNumber') || 1);
     const oversizedPolicy = u.searchParams.get('oversizedPolicy') === 'separate' ? 'separate' : 'split';
-    const plan = buildExportPlan(index, rootPath, maxPartBytes, oversizedPolicy);
+    const categories = parseListParam(u.searchParams.get('types'));
+    const customExtensions = parseListParam(u.searchParams.get('exts'));
+    const plan = buildExportPlan(
+      index,
+      rootPath,
+      maxPartBytes,
+      oversizedPolicy,
+      { categories, customExtensions },
+    );
     const part = plan.parts.find((p) => p.partNumber === partNumber);
     if (!part) return sendJson(res, 404, { error: 'Backup part not found' });
+    const tag = categories.length && !categories.includes('all') ? `_${categories.join('-')}` : '';
     const fileName = plan.partCount <= 1
-      ? 'TeleCloud_Full_Backup.zip'
-      : `TeleCloud_Backup_Part_${String(partNumber).padStart(2, '0')}_of_${String(plan.partCount).padStart(2, '0')}.zip`;
+      ? `TeleCloud_Backup${tag}.zip`
+      : `TeleCloud_Backup${tag}_Part_${String(partNumber).padStart(2, '0')}_of_${String(plan.partCount).padStart(2, '0')}.zip`;
     return await streamExportPart(res, index, storage, part, fileName);
   }
 
@@ -607,9 +660,36 @@ async function handleApi(req, res, u) {
 const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://localhost');
+
     if (u.pathname === MOUNT_PREFIX || u.pathname.startsWith(MOUNT_PREFIX + '/')) {
-      return await webdav.handle(req, res);
+      let ws = manager.getWorkspace('admin');
+      const authHdr = String(req.headers.authorization || '');
+      if (authHdr.startsWith('Basic ')) {
+        try {
+          const dec = Buffer.from(authHdr.slice(6).trim(), 'base64').toString('utf8');
+          const sep = dec.indexOf(':');
+          if (sep >= 0) {
+            const target = manager.getWorkspace(dec.slice(0, sep));
+            if (target) ws = target;
+          }
+        } catch {}
+      }
+      await ws.ensureBooted();
+      return await ws.webdav.handle(req, res);
     }
+
+    const shareMatch = /^\/s\/([A-Za-z0-9_-]+)(\/[a-z]+)?$/.exec(u.pathname);
+    if (shareMatch) {
+      const token = shareMatch[1];
+      const subRoute = shareMatch[2] || '';
+      const ws = await manager.resolveShare(token);
+      if (!ws) {
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end('<!doctype html><html><body style="background:#0b1120;color:#e2e8f0;font-family:sans-serif;padding:40px"><h2>Share Link Expired or Revoked</h2></body></html>');
+      }
+      return await ws.shares.handlePublicRequest(req, res, u, token, subRoute, readJsonBody);
+    }
+
     if (u.pathname.startsWith('/api/')) {
       return await handleApi(req, res, u);
     }
@@ -635,20 +715,16 @@ server.headersTimeout = 60000;
 server.keepAliveTimeout = 30000;
 
 async function boot() {
-  if (storage.hasCredentials()) {
-    const ok = await storage.checkAuthorized();
-    if (ok) {
-      await finalizeTelegramLogin().catch((e) => log('Channel init warning:', e.message));
-      log(`Telegram storage connected as ${storage.meInfo?.name || 'account'}`);
-    } else {
-      log('Telegram API credentials found, waiting for account login in Web Console.');
-    }
-  } else {
-    log('No Telegram credentials yet — finish setup in the Web Console.');
+  const adminWs = manager.getWorkspace('admin');
+  await adminWs.ensureBooted();
+  if (!adminWs.storage.authorized) {
+    log(adminWs.storage.hasCredentials()
+      ? 'Admin Telegram API credentials found, waiting for account login in Web Console.'
+      : 'No Telegram credentials yet — finish setup in the Web Console.');
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive server listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/)`);
+    log(`TeleCloud Drive v1.1.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 }
 
@@ -658,7 +734,6 @@ boot().catch((e) => {
 });
 
 process.on('SIGTERM', async () => {
-  index.saveNow();
-  await storage.disconnect();
+  await manager.shutdownAll();
   server.close(() => process.exit(0));
 });

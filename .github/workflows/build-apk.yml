@@ -28,14 +28,21 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Generate Release Signing Keystore
+      - name: Prepare Release Signing Keystore
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
         run: |
-          keytool -genkeypair -v \
-            -keystore "${{ runner.temp }}/release.jks" \
-            -alias telecloud \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass telecloud123 -keypass telecloud123 \
-            -dname "CN=TeleCloud Drive, OU=Personal, O=TeleCloud, L=Cloud, S=Net, C=US"
+          if [ -n "$RELEASE_KEYSTORE_B64" ]; then
+            echo "$RELEASE_KEYSTORE_B64" | base64 -d > "${{ runner.temp }}/release.jks"
+            keytool -list -keystore "${{ runner.temp }}/release.jks" -storepass telecloud123 >/dev/null
+          else
+            keytool -genkeypair -v \
+              -keystore "${{ runner.temp }}/release.jks" \
+              -alias telecloud \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass telecloud123 -keypass telecloud123 \
+              -dname "CN=TeleCloud Drive, OU=Personal, O=TeleCloud, L=Cloud, S=Net, C=US"
+          fi
 
       - name: Build Release APK
         working-directory: android-app

@@ -25,9 +25,53 @@ function toDosDateTime(ms) {
   return { dosTime, dosDate };
 }
 
-function buildExportPlan(index, rootPath = '/', maxPartBytes = 0, oversizedPolicy = 'split') {
+const FILE_TYPE_CATEGORIES = {
+  images: new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'heic', 'heif', 'avif', 'raw', 'cr2', 'nef', 'arw', 'dng', 'ico', 'tiff', 'tif']),
+  videos: new Set(['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv', 'wmv', 'm4v', '3gp', 'ts', 'mts']),
+  documents: new Set(['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'md', 'rtf', 'odt', 'ods', 'odp', 'json', 'xml', 'html', 'epub']),
+  audio: new Set(['mp3', 'flac', 'wav', 'aac', 'ogg', 'm4a', 'opus', 'wma', 'alac']),
+  archives: new Set(['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso']),
+};
+const ALL_KNOWN_EXTS = new Set(Object.values(FILE_TYPE_CATEGORIES).flatMap((s) => [...s]));
+
+function buildFileFilterMatcher(filterOpts = {}) {
+  const cats = Array.isArray(filterOpts?.categories)
+    ? filterOpts.categories.map((c) => String(c).trim().toLowerCase()).filter(Boolean)
+    : [];
+  const rawExts = Array.isArray(filterOpts?.customExtensions)
+    ? filterOpts.customExtensions
+    : String(filterOpts?.customExtensions || '').split(',');
+  const customExts = new Set(
+    rawExts.map((e) => String(e).trim().toLowerCase().replace(/^\./, '')).filter(Boolean),
+  );
+
+  if ((cats.length === 0 && customExts.size === 0) || cats.includes('all')) {
+    return () => true;
+  }
+
+  const allowedExts = new Set(customExts);
+  let allowOther = false;
+  for (const cat of cats) {
+    if (cat === 'other') allowOther = true;
+    else if (FILE_TYPE_CATEGORIES[cat]) {
+      for (const ext of FILE_TYPE_CATEGORIES[cat]) allowedExts.add(ext);
+    }
+  }
+
+  return (node) => {
+    const name = baseOf(node.path);
+    const dot = name.lastIndexOf('.');
+    const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+    if (allowedExts.has(ext)) return true;
+    if (allowOther && !ALL_KNOWN_EXTS.has(ext)) return true;
+    return false;
+  };
+}
+
+function buildExportPlan(index, rootPath = '/', maxPartBytes = 0, oversizedPolicy = 'split', filterOpts = {}) {
   const root = norm(rootPath);
-  const files = index.walkFiles(root);
+  const matcher = buildFileFilterMatcher(filterOpts);
+  const files = index.walkFiles(root).filter(matcher);
   const limit = Number(maxPartBytes || 0);
   const basePrefix = root === '/' ? '' : root + '/';
 
@@ -114,6 +158,7 @@ function buildExportPlan(index, rootPath = '/', maxPartBytes = 0, oversizedPolic
     rootPath: root,
     maxPartBytes: limit,
     oversizedPolicy,
+    filter: filterOpts || {},
     totalFiles: files.length,
     totalBytes,
     partCount: parts.length,
@@ -318,4 +363,4 @@ async function streamExportPart(res, index, storage, partSpec, downloadName) {
   if (!state.aborted) res.end();
 }
 
-module.exports = { buildExportPlan, streamExportPart };
+module.exports = { buildExportPlan, streamExportPart, FILE_TYPE_CATEGORIES };

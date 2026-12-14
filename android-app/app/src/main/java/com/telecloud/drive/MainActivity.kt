@@ -1,19 +1,20 @@
 package com.telecloud.drive
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
@@ -24,6 +25,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -35,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +50,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,9 +65,13 @@ private val TeleCloudColors = darkColorScheme(
     onSurface = Color(0xFFF1F5F9)
 )
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val sharedUrisState = mutableStateOf<List<Uri>>(emptyList())
+    private val appLockedState = mutableStateOf(false)
+    private var lastBackgroundedAt = 0L
+
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,7 +79,8 @@ class MainActivity : ComponentActivity() {
 
         val prefs = AppPrefs(applicationContext)
         val api = ApiClient(prefs)
-        SyncScheduler.schedulePeriodic(applicationContext)
+        appLockedState.value = prefs.hasPin()
+        SyncScheduler.scheduleConfigured(applicationContext)
 
         setContent {
             MaterialTheme(colorScheme = TeleCloudColors) {
@@ -78,17 +88,37 @@ class MainActivity : ComponentActivity() {
                     var loggedIn by remember { mutableStateOf(prefs.authToken.isNotBlank() && prefs.serverUrl.isNotBlank()) }
                     var selectedTab by remember { mutableIntStateOf(0) }
                     val sharedUris by sharedUrisState
+                    val locked by appLockedState
                     val scope = rememberCoroutineScope()
 
                     fun notify(msg: String) {
                         Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                     }
 
+                    LaunchedEffect(loggedIn) {
+                        if (loggedIn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS)
+                                != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                    }
+
                     if (!loggedIn) {
                         LoginScreen(
                             prefs = prefs,
                             api = api,
-                            onSuccess = { loggedIn = true }
+                            onSuccess = {
+                                loggedIn = true
+                                appLockedState.value = prefs.hasPin()
+                            }
+                        )
+                    } else if (locked && prefs.hasPin()) {
+                        ScreenLockGate(
+                            prefs = prefs,
+                            activity = this@MainActivity,
+                            onUnlocked = { appLockedState.value = false }
                         )
                     } else {
                         Scaffold(
@@ -110,7 +140,7 @@ class MainActivity : ComponentActivity() {
                                         selected = selectedTab == 2,
                                         onClick = { selectedTab = 2 },
                                         icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                        label = { Text("Backup & Vault") }
+                                        label = { Text("Backup & Settings") }
                                     )
                                 }
                             }
@@ -119,7 +149,9 @@ class MainActivity : ComponentActivity() {
                                 when (selectedTab) {
                                     0 -> DriveExplorerTab(
                                         api = api,
+                                        prefs = prefs,
                                         onNotify = ::notify,
+                                        onLockNow = { if (prefs.hasPin()) appLockedState.value = true },
                                         onUnauthorized = {
                                             prefs.clearSession()
                                             loggedIn = false
@@ -130,6 +162,7 @@ class MainActivity : ComponentActivity() {
                                         api = api,
                                         prefs = prefs,
                                         onNotify = ::notify,
+                                        onLockNow = { if (prefs.hasPin()) appLockedState.value = true },
                                         onLogout = {
                                             prefs.clearSession()
                                             loggedIn = false
@@ -141,9 +174,12 @@ class MainActivity : ComponentActivity() {
 
                         if (sharedUris.isNotEmpty()) {
                             var targetFolder by remember { mutableStateOf("/Shared") }
-                            var uploading by remember { mutableStateOf(false) }
+                            var isUrgent by remember { mutableStateOf(true) }
+                            var allowMobile by remember { mutableStateOf(true) }
+                            var queuing by remember { mutableStateOf(false) }
+
                             AlertDialog(
-                                onDismissRequest = { if (!uploading) sharedUrisState.value = emptyList() },
+                                onDismissRequest = { if (!queuing) sharedUrisState.value = emptyList() },
                                 title = { Text("Upload ${sharedUris.size} Shared File(s)") },
                                 text = {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -153,37 +189,53 @@ class MainActivity : ComponentActivity() {
                                             label = { Text("Target Cloud Folder (e.g. /Work or /Encrypted)") },
                                             singleLine = true
                                         )
-                                        if (uploading) Text("Uploading in chunks...")
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(checked = isUrgent, onCheckedChange = { isUrgent = it })
+                                            Text("Urgent priority (jump ahead of queue)")
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(checked = allowMobile, onCheckedChange = { allowMobile = it })
+                                            Text("Allow upload over Mobile Data")
+                                        }
                                     }
                                 },
                                 confirmButton = {
-                                    Button(enabled = !uploading, onClick = {
-                                        uploading = true
+                                    Button(enabled = !queuing, onClick = {
+                                        queuing = true
                                         val cleanDir = "/" + targetFolder.trim().trim('/')
                                         scope.launch {
-                                            var ok = 0
-                                            for (uri in sharedUris) {
-                                                try {
-                                                    val (name, size, mime) = withContext(Dispatchers.IO) {
-                                                        queryFileMeta(this@MainActivity, uri)
-                                                    }
-                                                    val dest = if (cleanDir == "/") "/$name" else "$cleanDir/$name"
-                                                    withContext(Dispatchers.IO) {
-                                                        contentResolver.openInputStream(uri)?.use { stream ->
-                                                            api.uploadChunked(dest, size, System.currentTimeMillis(), mime, stream)
-                                                        }
-                                                    }
-                                                    ok++
-                                                } catch (_: Exception) {}
+                                            val jobs = withContext(Dispatchers.IO) {
+                                                sharedUris.mapNotNull { uri ->
+                                                    try {
+                                                        val (name, size, mime) = queryFileMeta(this@MainActivity, uri)
+                                                        val dest = if (cleanDir == "/") "/$name" else "$cleanDir/$name"
+                                                        UploadJob(
+                                                            uri = uri,
+                                                            targetPath = dest,
+                                                            name = name,
+                                                            size = size,
+                                                            mtime = System.currentTimeMillis(),
+                                                            mime = mime,
+                                                            urgent = isUrgent,
+                                                            allowMobileData = allowMobile
+                                                        )
+                                                    } catch (_: Exception) { null }
+                                                }
                                             }
-                                            notify("Uploaded $ok file(s) to $cleanDir")
-                                            uploading = false
+                                            TransferManager.enqueueUploads(
+                                                this@MainActivity,
+                                                jobs,
+                                                urgent = isUrgent,
+                                                allowMobileData = allowMobile
+                                            )
+                                            notify("Queued ${jobs.size} file(s) to $cleanDir")
+                                            queuing = false
                                             sharedUrisState.value = emptyList()
                                         }
-                                    }) { Text("Upload") }
+                                    }) { Text("Queue Upload") }
                                 },
                                 dismissButton = {
-                                    TextButton(enabled = !uploading, onClick = { sharedUrisState.value = emptyList() }) {
+                                    TextButton(enabled = !queuing, onClick = { sharedUrisState.value = emptyList() }) {
                                         Text("Cancel")
                                     }
                                 }
@@ -191,6 +243,22 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        lastBackgroundedAt = System.currentTimeMillis()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val prefs = AppPrefs(applicationContext)
+        if (prefs.hasPin() && lastBackgroundedAt > 0L) {
+            val elapsedSec = (System.currentTimeMillis() - lastBackgroundedAt) / 1000L
+            if (prefs.autoLockTimeoutSec <= 0 || elapsedSec >= prefs.autoLockTimeoutSec) {
+                appLockedState.value = true
             }
         }
     }
@@ -247,8 +315,8 @@ private fun LoginScreen(
         ) {
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(Icons.Default.Cloud, contentDescription = null, tint = Color(0xFF38BDF8))
-                Text("TeleCloud Drive", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Connect to your personal cloud drive (works on Phone & Android TV).", color = Color(0xFF94A3B8))
+                Text("TeleCloud Drive v1.1", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("Connect to your personal cloud drive (Phone, Tablet & Android TV).", color = Color(0xFF94A3B8))
                 OutlinedTextField(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },

@@ -1,9 +1,13 @@
 package com.telecloud.drive
 
+import okhttp3.Call
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
@@ -30,8 +34,10 @@ class ApiClient(private val prefs: AppPrefs) {
 
     private fun enc(v: String): String = URLEncoder.encode(v, "UTF-8")
 
-    private fun execJson(req: Request): JSONObject {
-        client.newCall(req).execute().use { resp ->
+    private fun execJson(req: Request, onCallCreated: (Call) -> Unit = {}): JSONObject {
+        val call = client.newCall(req)
+        onCallCreated(call)
+        call.execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
             val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject().put("raw", raw) }
             if (!resp.isSuccessful) {
@@ -55,6 +61,15 @@ class ApiClient(private val prefs: AppPrefs) {
             .url("${baseUrl()}$pathAndQuery")
             .header("Authorization", "Bearer ${prefs.authToken}")
             .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        return execJson(req)
+    }
+
+    private fun authDelete(pathAndQuery: String): JSONObject {
+        val req = Request.Builder()
+            .url("${baseUrl()}$pathAndQuery")
+            .header("Authorization", "Bearer ${prefs.authToken}")
+            .delete()
             .build()
         return execJson(req)
     }
@@ -84,9 +99,11 @@ class ApiClient(private val prefs: AppPrefs) {
         val me = tg.optJSONObject("me")
         val ch = tg.optJSONObject("channel")
         val vault = o.getJSONObject("vault")
+        val rec = vault.optJSONObject("recovery")
         val stats = o.getJSONObject("stats")
         return ServerStatus(
             username = o.optString("username", "admin"),
+            role = o.optString("role", "user"),
             tgHasKeys = tg.optBoolean("hasCredentials", false),
             tgAuthorized = tg.optBoolean("authorized", false),
             tgName = me?.optString("name", "") ?: "",
@@ -97,7 +114,11 @@ class ApiClient(private val prefs: AppPrefs) {
             encryptionMode = vault.optString("encryptionMode", "vault"),
             fileCount = stats.optInt("files", 0),
             totalBytes = stats.optLong("bytes", 0L),
-            webdavUrl = o.optString("webdavUrl", "${baseUrl()}/webdav/")
+            webdavUrl = o.optString("webdavUrl", "${baseUrl()}/webdav/"),
+            recoveryKeyEnabled = rec?.optBoolean("recoveryKeyEnabled", false) ?: false,
+            totpEnabled = rec?.optBoolean("totpEnabled", false) ?: false,
+            telegramOtpEnabled = rec?.optBoolean("telegramOtpEnabled", false) ?: false,
+            emailOtpEnabled = rec?.optBoolean("emailOtpEnabled", false) ?: false
         )
     }
 
@@ -134,12 +155,7 @@ class ApiClient(private val prefs: AppPrefs) {
     }
 
     fun delete(path: String) {
-        val req = Request.Builder()
-            .url("${baseUrl()}/api/fs/item?path=${enc(path)}")
-            .header("Authorization", "Bearer ${prefs.authToken}")
-            .delete()
-            .build()
-        execJson(req)
+        authDelete("/api/fs/item?path=${enc(path)}")
     }
 
     fun checkExists(dir: String, files: List<Pair<String, Long>>): Map<String, Boolean> {
@@ -167,6 +183,59 @@ class ApiClient(private val prefs: AppPrefs) {
         )
     }
 
+    // ---------- Resumable 4 MB Chunked Upload API ----------
+    fun initUpload(targetPath: String, size: Long, mtime: Long, mime: String?): String {
+        val initPayload = JSONObject()
+            .put("path", targetPath)
+            .put("size", size)
+            .put("mtime", mtime)
+        if (!mime.isNullOrBlank()) initPayload.put("mime", mime)
+        return authPost("/api/upload/init", initPayload).getString("uploadId")
+    }
+
+    fun getUploadStatus(uploadId: String): Long {
+        val res = authGet("/api/upload/$uploadId/status")
+        return res.optLong("received", 0L)
+    }
+
+    fun putUploadChunk(
+        uploadId: String,
+        offset: Long,
+        data: ByteArray,
+        length: Int,
+        onCallCreated: (Call) -> Unit = {},
+        onSliceProgress: (Int) -> Unit = {}
+    ) {
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = binMedia
+            override fun contentLength(): Long = length.toLong()
+            override fun writeTo(sink: BufferedSink) {
+                var sent = 0
+                val step = 32 * 1024
+                while (sent < length) {
+                    val take = minOf(step, length - sent)
+                    sink.write(data, sent, take)
+                    sent += take
+                    onSliceProgress(sent)
+                }
+            }
+        }
+        val req = Request.Builder()
+            .url("${baseUrl()}/api/upload/$uploadId/chunk?offset=$offset")
+            .header("Authorization", "Bearer ${prefs.authToken}")
+            .put(body)
+            .build()
+        execJson(req, onCallCreated)
+    }
+
+    fun completeUpload(uploadId: String) {
+        authPost("/api/upload/$uploadId/complete", JSONObject())
+    }
+
+    fun abortUpload(uploadId: String) {
+        try { authDelete("/api/upload/$uploadId") } catch (_: Exception) {}
+    }
+
     fun uploadChunked(
         targetPath: String,
         size: Long,
@@ -175,18 +244,10 @@ class ApiClient(private val prefs: AppPrefs) {
         input: InputStream,
         onProgress: (Long, Long) -> Unit = { _, _ -> }
     ) {
-        val initPayload = JSONObject()
-            .put("path", targetPath)
-            .put("size", size)
-            .put("mtime", mtime)
-        if (!mime.isNullOrBlank()) initPayload.put("mime", mime)
-
-        val init = authPost("/api/upload/init", initPayload)
-        val uploadId = init.getString("uploadId")
-
+        val uploadId = initUpload(targetPath, size, mtime, mime)
         try {
             if (size > 0L) {
-                val chunkSize = 8 * 1024 * 1024
+                val chunkSize = 4 * 1024 * 1024
                 val buffer = ByteArray(chunkSize)
                 var offset = 0L
                 while (offset < size) {
@@ -197,38 +258,32 @@ class ApiClient(private val prefs: AppPrefs) {
                         filled += r
                     }
                     if (filled <= 0) break
-                    val body = buffer.toRequestBody(binMedia, 0, filled)
-                    val req = Request.Builder()
-                        .url("${baseUrl()}/api/upload/$uploadId/chunk?offset=$offset")
-                        .header("Authorization", "Bearer ${prefs.authToken}")
-                        .put(body)
-                        .build()
-                    execJson(req)
+                    putUploadChunk(uploadId, offset, buffer, filled)
                     offset += filled
                     onProgress(offset, size)
                 }
             }
-            authPost("/api/upload/$uploadId/complete", JSONObject())
+            completeUpload(uploadId)
         } catch (e: Exception) {
-            try {
-                val abortReq = Request.Builder()
-                    .url("${baseUrl()}/api/upload/$uploadId")
-                    .header("Authorization", "Bearer ${prefs.authToken}")
-                    .delete()
-                    .build()
-                client.newCall(abortReq).execute().close()
-            } catch (_: Exception) {}
+            abortUpload(uploadId)
             throw e
         }
     }
 
-    fun downloadUrlToStream(url: String, output: OutputStream, onProgress: (Long, Long) -> Unit = { _, _ -> }) {
+    fun downloadUrlToStream(
+        url: String,
+        output: OutputStream,
+        onCallCreated: (Call) -> Unit = {},
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ) {
         val req = Request.Builder().url(url).get().build()
-        client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        onCallCreated(call)
+        call.execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Download failed (HTTP ${resp.code})")
             val body = resp.body ?: throw IllegalStateException("Empty download response")
             val total = body.contentLength()
-            val buf = ByteArray(128 * 1024)
+            val buf = ByteArray(64 * 1024)
             var done = 0L
             body.byteStream().use { input ->
                 while (true) {
@@ -242,13 +297,55 @@ class ApiClient(private val prefs: AppPrefs) {
         }
     }
 
-    fun exportPlan(rootPath: String, maxPartBytes: Long, oversizedPolicy: String): ExportPlan {
+    // ---------- Public Shares ----------
+    fun listShares(): List<ShareLink> {
+        val arr = authGet("/api/shares").getJSONArray("shares")
+        return (0 until arr.length()).map { i -> parseShare(arr.getJSONObject(i)) }
+    }
+
+    fun createShare(path: String, allowDownload: Boolean, expiresInHours: Int, password: String): ShareLink {
+        val payload = JSONObject()
+            .put("path", path)
+            .put("allowDownload", allowDownload)
+            .put("expiresInHours", expiresInHours)
+            .put("password", password)
+        return parseShare(authPost("/api/shares", payload).getJSONObject("share"))
+    }
+
+    fun revokeShare(token: String) {
+        authDelete("/api/shares/${enc(token)}")
+    }
+
+    private fun parseShare(o: JSONObject) = ShareLink(
+        token = o.getString("token"),
+        path = o.getString("path"),
+        label = o.optString("label", o.getString("path")),
+        isDir = o.optBoolean("isDir", false),
+        allowDownload = o.optBoolean("allowDownload", false),
+        hasPassword = o.optBoolean("hasPassword", false),
+        expiresAt = if (o.isNull("expiresAt")) null else o.optLong("expiresAt"),
+        expired = o.optBoolean("expired", false),
+        shareUrl = o.getString("shareUrl")
+    )
+
+    // ---------- Selective Bulk Export ----------
+    fun exportPlan(
+        rootPath: String,
+        maxPartBytes: Long,
+        oversizedPolicy: String,
+        categories: List<String> = listOf("all"),
+        customExtensions: String = ""
+    ): ExportPlan {
+        val catArr = JSONArray()
+        categories.forEach { catArr.put(it) }
         val res = authPost(
             "/api/export/plan",
             JSONObject()
                 .put("rootPath", rootPath)
                 .put("maxPartBytes", maxPartBytes)
                 .put("oversizedPolicy", oversizedPolicy)
+                .put("categories", catArr)
+                .put("customExtensions", customExtensions)
         )
         val arr = res.getJSONArray("parts")
         val parts = (0 until arr.length()).map { i ->
@@ -271,10 +368,19 @@ class ApiClient(private val prefs: AppPrefs) {
         )
     }
 
-    fun exportDownloadUrl(rootPath: String, maxPartBytes: Long, partNumber: Int, oversizedPolicy: String): String =
-        "${baseUrl()}/api/export/download?rootPath=${enc(rootPath)}&maxPartBytes=$maxPartBytes&partNumber=$partNumber&oversizedPolicy=${enc(oversizedPolicy)}&token=${enc(prefs.authToken)}"
+    fun exportDownloadUrl(
+        rootPath: String,
+        maxPartBytes: Long,
+        partNumber: Int,
+        oversizedPolicy: String,
+        categories: List<String> = listOf("all"),
+        customExtensions: String = ""
+    ): String {
+        val typesStr = categories.joinToString(",")
+        return "${baseUrl()}/api/export/download?rootPath=${enc(rootPath)}&maxPartBytes=$maxPartBytes&partNumber=$partNumber&oversizedPolicy=${enc(oversizedPolicy)}&types=${enc(typesStr)}&exts=${enc(customExtensions)}&u=${enc(prefs.username)}&token=${enc(prefs.authToken)}"
+    }
 
-    // Vault & Telegram Setup
+    // ---------- Vault & Recovery ----------
     fun setupVault(password: String, mode: String) {
         authPost("/api/vault/setup", JSONObject().put("password", password).put("mode", mode))
     }
@@ -291,6 +397,65 @@ class ApiClient(private val prefs: AppPrefs) {
         authPost("/api/vault/mode", JSONObject().put("mode", mode))
     }
 
+    fun generateVaultRecoveryKey(): String =
+        authPost("/api/vault/recovery/key", JSONObject()).getString("recoveryKey")
+
+    fun initVaultTotp(): Pair<String, String> {
+        val o = authPost("/api/vault/recovery/totp/init", JSONObject())
+        return o.getString("secret") to o.getString("otpauthUrl")
+    }
+
+    fun confirmVaultTotp(code: String) {
+        authPost("/api/vault/recovery/totp/confirm", JSONObject().put("code", code.trim()))
+    }
+
+    fun setVaultTelegramOtp(enabled: Boolean) {
+        authPost("/api/vault/recovery/telegram", JSONObject().put("enabled", enabled))
+    }
+
+    fun disableVaultRecoveryMethod(method: String) {
+        authPost("/api/vault/recovery/disable", JSONObject().put("method", method))
+    }
+
+    fun sendVaultRecoveryOtp(method: String): String =
+        authPost("/api/vault/recovery/send-otp", JSONObject().put("method", method)).optString("sentTo", method)
+
+    fun resetVaultPassphrase(method: String, codeOrKey: String, newPassword: String) {
+        authPost(
+            "/api/vault/recovery/reset",
+            JSONObject()
+                .put("method", method)
+                .put("code", codeOrKey.trim())
+                .put("recoveryKey", codeOrKey.trim())
+                .put("newPassword", newPassword)
+        )
+    }
+
+    // ---------- Admin Family Multi-User Management ----------
+    fun listUsers(): List<FamilyUser> {
+        val arr = authGet("/api/admin/users").getJSONArray("users")
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val st = o.optJSONObject("stats")
+            FamilyUser(
+                username = o.getString("username"),
+                role = o.optString("role", "user"),
+                tgAuthorized = o.optBoolean("tgAuthorized", false),
+                fileCount = st?.optInt("files", 0) ?: 0,
+                totalBytes = st?.optLong("bytes", 0L) ?: 0L
+            )
+        }
+    }
+
+    fun createUser(username: String, password: String) {
+        authPost("/api/admin/users", JSONObject().put("username", username.trim()).put("password", password))
+    }
+
+    fun deleteUser(username: String) {
+        authDelete("/api/admin/users/${enc(username)}")
+    }
+
+    // ---------- Telegram Setup ----------
     fun saveTgKeys(apiId: String, apiHash: String) {
         authPost("/api/tg/credentials", JSONObject().put("apiId", apiId.trim()).put("apiHash", apiHash.trim()))
     }

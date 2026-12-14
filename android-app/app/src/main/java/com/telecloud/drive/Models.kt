@@ -43,6 +43,7 @@ data class ExportPlan(
 
 data class ServerStatus(
     val username: String,
+    val role: String = "user",
     val tgHasKeys: Boolean,
     val tgAuthorized: Boolean,
     val tgName: String,
@@ -53,7 +54,31 @@ data class ServerStatus(
     val encryptionMode: String,
     val fileCount: Int,
     val totalBytes: Long,
-    val webdavUrl: String
+    val webdavUrl: String,
+    val recoveryKeyEnabled: Boolean = false,
+    val totpEnabled: Boolean = false,
+    val telegramOtpEnabled: Boolean = false,
+    val emailOtpEnabled: Boolean = false
+)
+
+data class ShareLink(
+    val token: String,
+    val path: String,
+    val label: String,
+    val isDir: Boolean,
+    val allowDownload: Boolean,
+    val hasPassword: Boolean,
+    val expiresAt: Long?,
+    val expired: Boolean,
+    val shareUrl: String
+)
+
+data class FamilyUser(
+    val username: String,
+    val role: String,
+    val tgAuthorized: Boolean,
+    val fileCount: Int,
+    val totalBytes: Long
 )
 
 data class SyncRule(
@@ -163,4 +188,10 @@ fun formatBytes(bytes: Long): String {
         i++
     }
     return String.format(Locale.US, if (v >= 100) "%.0f %s" else "%.1f %s", v, units[i])
+}
+
+fun formatSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return "0 KB/s"
+    if (bytesPerSec < 1024L * 1024L) return "${bytesPerSec / 1024L} KB/s"
+    return String.format(Locale.US, "%.2f MB/s", bytesPerSec.toDouble() / (1024.0 * 1024.0))
 }
