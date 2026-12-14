@@ -70,10 +70,19 @@ async function refreshStatus() {
     tgPill.className = 'pill ok';
     $('tgConnectedBox').classList.remove('hidden');
     $('tgAccountInfo').textContent = `Connected Account: ${st.tg.me?.name || ''} (@${st.tg.me?.username || 'n/a'}, ID: ${st.tg.me?.id || ''}) • Channel: ${st.tg.channel?.title || 'TeleCloud Drive'}`;
+    loadChannels().catch(() => {});
   } else {
     tgPill.textContent = 'Telegram: Not Linked';
     tgPill.className = 'pill warn';
     $('tgConnectedBox').classList.add('hidden');
+  }
+  const qb = $('quotaPauseBanner');
+  if (st.tg.quotaPausedUntil && st.tg.quotaPausedUntil > Date.now()) {
+    const mins = Math.max(1, Math.ceil((st.tg.quotaPausedUntil - Date.now()) / 60000));
+    qb.textContent = `Telegram rate-limit cooldown active (~${mins} min remaining). Uploads will automatically resume afterward.`;
+    qb.classList.remove('hidden');
+  } else {
+    qb.classList.add('hidden');
   }
   if (st.tg.apiId) $('tgApiId').value = st.tg.apiId;
 
@@ -435,6 +444,47 @@ $('tgLogoutBtn').onclick = async () => {
   await api('/api/tg/logout', { method: 'POST' });
   await refreshStatus();
   toast('Telegram account unlinked');
+};
+
+async function loadChannels() {
+  const res = await api('/api/tg/channels');
+  const sel = $('tgChannelSelect');
+  sel.innerHTML = '';
+  for (const ch of res.channels || []) {
+    const opt = document.createElement('option');
+    opt.value = ch.id;
+    opt.textContent = `${ch.title}${ch.isCurrent ? ' (Active)' : ''}`;
+    if (ch.isCurrent) opt.selected = true;
+    sel.appendChild(opt);
+  }
+}
+
+$('refreshChannelsBtn').onclick = async () => {
+  try {
+    await loadChannels();
+    toast('Channels refreshed');
+  } catch (err) { toast(err.message); }
+};
+
+$('useChannelBtn').onclick = async () => {
+  const channelId = $('tgChannelSelect').value;
+  if (!channelId) return;
+  try {
+    await api('/api/tg/channel', { method: 'POST', json: { channelId } });
+    toast('Switched Telegram storage channel!');
+    await Promise.all([refreshStatus(), loadDir('/')]);
+  } catch (err) { toast(err.message, 5000); }
+};
+
+$('createChannelBtn').onclick = async () => {
+  const title = $('newChannelTitle').value.trim();
+  if (!title) return toast('Enter a channel name');
+  try {
+    await api('/api/tg/channel', { method: 'POST', json: { createTitle: title } });
+    $('newChannelTitle').value = '';
+    toast(`Created and linked private channel "${title}"!`);
+    await Promise.all([refreshStatus(), loadDir('/')]);
+  } catch (err) { toast(err.message, 5000); }
 };
 
 // Vault handlers

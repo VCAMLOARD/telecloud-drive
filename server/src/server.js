@@ -245,6 +245,7 @@ async function handleApi(req, res, u) {
         authorized: storage.authorized,
         me: storage.meInfo,
         channel: storage.channelInfo,
+        quotaPausedUntil: storage.quotaPausedUntil || 0,
       },
       vault: {
         enabled: Boolean(index.meta.vault),
@@ -336,6 +337,30 @@ async function handleApi(req, res, u) {
     cfg.tgChannel = null;
     auth.save();
     return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/tg/channels') {
+    const channels = await storage.listOwnedPrivateChannels();
+    return sendJson(res, 200, { current: storage.channelInfo, channels });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/tg/channel') {
+    const body = await readJsonBody(req);
+    const ch = await storage.selectOrCreateChannel({
+      channelId: body.channelId,
+      createTitle: body.createTitle,
+    });
+    cfg.tgChannel = ch;
+    auth.save();
+    try {
+      const remote = await storage.findLatestIndex(0);
+      if (remote && remote.data && index.stats().files === 0) {
+        index.fromJSON(remote.data);
+        index.ensureEncryptedFolder();
+        index.saveNow();
+      }
+    } catch {}
+    return sendJson(res, 200, { ok: true, channel: ch });
   }
 
   // ---------- Encryption Vault ----------

@@ -74,10 +74,24 @@
         <div class="panel-card">
           <h2>Secondary Telegram Storage Account</h2>
           <p>Use a separate/secondary Telegram account with your own <code>api_id</code> and <code>api_hash</code> from <strong>my.telegram.org</strong> so your main Telegram account stays completely isolated.</p>
+          <div id="quotaPauseBanner" class="upload-bar hidden" style="border-color:var(--warn)"></div>
           <div id="tgConnectedBox" class="hidden" style="margin-bottom:16px">
             <div class="code-pill" id="tgAccountInfo"></div>
-            <div style="margin-top:10px">
+            <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
               <button id="tgLogoutBtn" class="danger">Unlink Telegram Account</button>
+            </div>
+            <div style="margin-top:16px;padding:14px;background:var(--card);border:1px solid var(--border);border-radius:12px">
+              <h3 style="margin:0 0 6px">3. Storage Telegram Channel</h3>
+              <p style="margin:0 0 10px;font-size:13px;color:var(--muted)">By default, TeleCloud auto-creates and uses a private channel named <strong>TeleCloud Drive</strong> on your secondary account. You can switch to another private channel or create a custom-named private channel here:</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+                <select id="tgChannelSelect" style="flex:1;min-width:220px"></select>
+                <button id="refreshChannelsBtn">Refresh Channels</button>
+                <button id="useChannelBtn" class="primary">Use Selected Channel</button>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <input id="newChannelTitle" placeholder="New private channel name (e.g. MyCloudVault)" style="flex:1;min-width:220px">
+                <button id="createChannelBtn">Create & Use New Channel</button>
+              </div>
             </div>
           </div>
 

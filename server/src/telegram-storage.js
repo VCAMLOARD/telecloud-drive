@@ -37,6 +37,7 @@ class TelegramStorage {
     this.authorized = false;
     this.meInfo = null;
     this.channelInfo = null;
+    this.quotaPausedUntil = 0;
     if (this.apiId && this.apiHash) {
       this._initClient(session || '');
     }
@@ -371,6 +372,67 @@ class TelegramStorage {
     return this.channelInfo;
   }
 
+  async listOwnedPrivateChannels() {
+    if (!this.authorized || !this.client) return [];
+    const currentId = this.channelInfo?.id ? String(this.channelInfo.id) : null;
+    const list = [];
+    for await (const d of this.client.iterDialogs({ limit: 400 })) {
+      const ent = d.entity;
+      if (!(ent instanceof Api.Channel) || !ent.broadcast || ent.username || ent.left) continue;
+      if (!ent.creator && !ent.adminRights) continue;
+      list.push({
+        id: ent.id.toString(),
+        hash: ent.accessHash.toString(),
+        title: ent.title || 'Private Channel',
+        isCurrent: ent.id.toString() === currentId,
+      });
+    }
+    return list;
+  }
+
+  async selectOrCreateChannel({ channelId, createTitle }) {
+    if (!this.authorized || !this.client) {
+      throw Object.assign(new Error('Link a Telegram account first.'), { status: 400 });
+    }
+    const title = String(createTitle || '').trim();
+    if (title) {
+      const res = await this.client.invoke(new Api.channels.CreateChannel({
+        title: title.slice(0, 128),
+        about: `TeleCloud Drive private storage backend. Do not delete messages here. ${CHANNEL_MARK}`,
+        broadcast: true,
+      }));
+      const ch = res.chats.find((c) => c instanceof Api.Channel);
+      this.peer = new Api.InputPeerChannel({ channelId: ch.id, accessHash: ch.accessHash });
+      this.channelInfo = {
+        id: ch.id.toString(),
+        hash: ch.accessHash.toString(),
+        title: ch.title,
+        created: true,
+      };
+      this._msgCache.clear();
+      return this.channelInfo;
+    }
+
+    const wantedId = String(channelId || '').trim();
+    const channels = await this.listOwnedPrivateChannels();
+    const match = channels.find((c) => c.id === wantedId);
+    if (!match) {
+      throw Object.assign(new Error('Selected private channel was not found or is not writable.'), { status: 404 });
+    }
+    this.peer = new Api.InputPeerChannel({
+      channelId: bigInt(match.id),
+      accessHash: bigInt(match.hash),
+    });
+    this.channelInfo = {
+      id: match.id,
+      hash: match.hash,
+      title: match.title,
+      created: false,
+    };
+    this._msgCache.clear();
+    return this.channelInfo;
+  }
+
   createUploadStream({ nome, tamanho, ref, encrypt, onProgress }) {
     if (!this.authorized || !this.peer) {
       throw Object.assign(new Error('Telegram storage account is not connected yet.'), { code: 'EACCES' });
@@ -410,7 +472,14 @@ class TelegramStorage {
             return;
           } catch (e) {
             if (e.seconds) {
-              await new Promise((r) => setTimeout(r, Math.min(e.seconds, 60) * 1000));
+              if (e.seconds > 60) {
+                tg.quotaPausedUntil = Date.now() + e.seconds * 1000;
+                throw Object.assign(
+                  new Error(`Telegram rate-limit cooldown: retry after ${e.seconds}s`),
+                  { status: 429, retryAfter: e.seconds },
+                );
+              }
+              await new Promise((r) => setTimeout(r, e.seconds * 1000));
               continue;
             }
             if (t < 8) {
@@ -601,7 +670,17 @@ class TelegramStorage {
         if (e.code === 'ENOENT') throw e;
         if (m.startsWith('FILE_REFERENCE')) { state.refRefresh = true; continue; }
         if (e.newDc || m.startsWith('FILE_MIGRATE')) { state.dcId = e.newDc; continue; }
-        if (e.seconds) { await new Promise((r) => setTimeout(r, Math.min(e.seconds, 30) * 1000)); continue; }
+        if (e.seconds) {
+          if (e.seconds > 60) {
+            this.quotaPausedUntil = Date.now() + e.seconds * 1000;
+            throw Object.assign(
+              new Error(`Telegram rate-limit cooldown: retry after ${e.seconds}s`),
+              { status: 429, retryAfter: e.seconds },
+            );
+          }
+          await new Promise((r) => setTimeout(r, e.seconds * 1000));
+          continue;
+        }
         if (attempt < 4) { await new Promise((r) => setTimeout(r, 500 * (attempt + 1))); continue; }
         throw e;
       }
