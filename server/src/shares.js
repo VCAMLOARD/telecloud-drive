@@ -297,7 +297,9 @@ class ShareManager {
   input{width:100%;padding:11px 13px;border-radius:10px;border:1px solid var(--border);background:#0b1222;color:#fff;font-size:15px}
 </style>
 </head>
-<body><div class="wrap"><div class="card">${innerHtml}</div></div></body></html>`;
+<body><div class="wrap"><div class="card">${innerHtml}</div></div>
+<script>if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/video-sw.js', { scope: '/' }).catch(function(){}); }</script>
+</body></html>`;
   }
 
   _renderPasswordPage(share) {

@@ -124,6 +124,7 @@ async function serveStream(req, res, { node, storage, download = false }) {
   if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
 
   res.writeHead(status, headers);
+  try { req.socket?.setNoDelay?.(true); } catch {}
   if (req.method === 'HEAD' || size === 0) return res.end();
 
   let aborted = false;
@@ -203,9 +204,51 @@ async function servePreview(req, res, { node, storage, streamUrl, allowDownload 
 
   const roAttr = allowDownload ? '' : ' controlsList="nodownload" disablePictureInPicture oncontextmenu="return false;"';
   if (['.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.3gp'].includes(ext)) {
+    const swUrl = streamUrl + (streamUrl.includes('?') ? '&' : '?') + 'sw=1';
+    const videoJs = `
+      (async function(){
+        const v = document.getElementById('tcVideo');
+        const st = document.getElementById('bufStatus');
+        const rawSrc = ${JSON.stringify(streamUrl)};
+        const swSrc = ${JSON.stringify(swUrl)};
+        let usedSw = false;
+        if ('serviceWorker' in navigator) {
+          try {
+            await navigator.serviceWorker.register('/video-sw.js', { scope: '/' });
+            if (!navigator.serviceWorker.controller) {
+              await new Promise((resolve) => {
+                const t = setTimeout(resolve, 900);
+                navigator.serviceWorker.addEventListener('controllerchange', () => { clearTimeout(t); resolve(); }, { once: true });
+              });
+            }
+            usedSw = Boolean(navigator.serviceWorker.controller);
+          } catch {}
+        }
+        v.src = usedSw ? swSrc : rawSrc;
+        function updateBuf() {
+          if (!v.duration && !v.buffered.length) return;
+          let ahead = 0;
+          const ct = v.currentTime || 0;
+          for (let i = 0; i < v.buffered.length; i++) {
+            if (v.buffered.start(i) <= ct + 0.5 && v.buffered.end(i) >= ct) {
+              ahead = Math.max(ahead, v.buffered.end(i) - ct);
+            }
+          }
+          const mode = usedSw ? '⚡ 4-Lane Stream' : 'Direct Stream';
+          st.textContent = mode + ' • Buffered ' + ahead.toFixed(1) + 's ahead';
+        }
+        v.addEventListener('progress', updateBuf);
+        v.addEventListener('timeupdate', updateBuf);
+        v.addEventListener('waiting', () => { st.textContent = (usedSw ? '⚡ 4-Lane Stream' : 'Direct Stream') + ' • Buffering...'; });
+        v.addEventListener('playing', updateBuf);
+      })();
+    `;
     const html = wrapReaderHtml(
       name,
-      `<video controls autoplay playsinline preload="auto"${roAttr} style="width:100%;max-height:80vh;border-radius:12px;background:#000" src="${escapeHtml(streamUrl)}"></video>`,
+      `<video id="tcVideo" controls autoplay playsinline preload="auto"${roAttr} style="width:100%;max-height:78vh;border-radius:12px;background:#000"></video>
+       <div id="bufStatus" style="margin-top:8px;font-size:12px;color:#94a3b8">Starting multi-lane stream...</div>`,
+      '',
+      videoJs,
     );
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);

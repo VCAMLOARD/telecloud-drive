@@ -123,6 +123,9 @@ function serveStaticFile(req, res, pathname) {
     'Content-Length': st.size,
     'Cache-Control': ['.html', '.js', '.css', '.apk', '.zip', '.ipynb'].includes(ext) ? 'no-cache' : 'public, max-age=300',
   };
+  if (path.basename(safePath) === 'video-sw.js') {
+    headers['Service-Worker-Allowed'] = '/';
+  }
   if (ext === '.apk' || ext === '.zip' || ext === '.ipynb') {
     headers['Content-Disposition'] = `attachment; filename="${path.basename(safePath)}"`;
   }
@@ -137,6 +140,15 @@ function originOf(req) {
   const proto = fwd ? String(fwd).split(',')[0].trim() : (req.socket && req.socket.encrypted ? 'https' : 'http');
   const host = req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`;
   return `${proto}://${host}`;
+}
+
+function shareOriginOf(req) {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0];
+  const dh = directHttps ? directHttps.status() : null;
+  if (dh && dh.enabled && dh.trusted && dh.url && /\.ts\.net$/i.test(host)) {
+    return dh.url;
+  }
+  return originOf(req);
 }
 
 function parseListParam(val) {
@@ -487,7 +499,7 @@ async function handleApi(req, res, u) {
 
   // ---------- Public Share Links (/api/shares) ----------
   if (req.method === 'GET' && pathname === '/api/shares') {
-    return sendJson(res, 200, { shares: shares.list(originOf(req)) });
+    return sendJson(res, 200, { shares: shares.list(shareOriginOf(req)) });
   }
   if (req.method === 'POST' && pathname === '/api/shares') {
     const body = await readJsonBody(req);
@@ -496,7 +508,7 @@ async function handleApi(req, res, u) {
       allowDownload: Boolean(body.allowDownload),
       expiresInHours: Number(body.expiresInHours || 0),
       password: body.password || '',
-    }, originOf(req));
+    }, shareOriginOf(req));
     return sendJson(res, 201, { ok: true, share: created });
   }
   const shareDelMatch = /^\/api\/shares\/([A-Za-z0-9_-]+)$/.exec(pathname);
@@ -1136,6 +1148,17 @@ async function handleRequest(req, res) {
     if (shareMatch) {
       const token = shareMatch[1];
       const subRoute = shareMatch[2] || '';
+      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0];
+      const dh = directHttps ? directHttps.status() : null;
+      if (
+        (req.method === 'GET' || req.method === 'HEAD') &&
+        (subRoute === '' || subRoute === '/preview') &&
+        /\.ts\.net$/i.test(reqHost) &&
+        dh && dh.enabled && dh.trusted && dh.url
+      ) {
+        res.writeHead(302, { Location: `${dh.url}${req.url}`, 'Cache-Control': 'no-store' });
+        return res.end();
+      }
       const ws = await manager.resolveShare(token);
       if (!ws) {
         res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });

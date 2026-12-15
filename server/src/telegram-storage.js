@@ -16,8 +16,8 @@ const LEGACY_INDEX_FILE_NAME = 'teledisco-indice.json';
 
 const CHUNK = 1024 * 1024; // 1 MiB download block (max for upload.GetFile)
 const PARALLEL_DL = 8; // 8 concurrent 1 MiB streams for smooth HD/4K video playback
-const CHUNK_LRU_MAX = 32; // Sliding 32 MiB read-ahead cache (fits safely inside 220M MemoryMax)
-const PREFETCH_AHEAD = 6; // Prefetch next 6 MiB ahead of active video range
+const CHUNK_LRU_MAX = 28; // Sliding 28 MiB read-ahead cache (fits safely inside 220M MemoryMax)
+const PREFETCH_AHEAD = 10; // Prefetch next 10 MiB ahead of active video range
 const UP_PARTE = 512 * 1024; // 512 KiB upload slice (Telegram max)
 const UP_GRANDE = 10 * 1024 * 1024;
 const UP_PARALELO = 12; // 12 concurrent 512 KiB upload slices (6 MiB in flight)
@@ -823,6 +823,7 @@ class TelegramStorage {
     if (this.quotaPausedUntil > Date.now()) return;
     const partSize = typeof part === 'object' && Number.isFinite(part.size) ? part.size : null;
     for (let i = 0; i < count; i++) {
+      if (this._chunkInflight.size >= 14) break;
       const o = fromOffset + i * CHUNK;
       if (partSize !== null && o >= partSize) break;
       const ref = typeof part === 'object' ? part.chat : null;
@@ -859,9 +860,11 @@ class TelegramStorage {
         p.catch(() => {}); // Prevent UnhandledPromiseRejection if stream aborts early
         pending.push({ o, p });
       }
-      if (next >= offsets.length && offsets.length > 0) {
-        const lastOffset = offsets[offsets.length - 1];
-        this._prefetchAhead(part, lastOffset + CHUNK, PREFETCH_AHEAD, state);
+      const horizonOffset = pending.length
+        ? pending[pending.length - 1].o + CHUNK
+        : (offsets.length > 0 ? offsets[offsets.length - 1] + CHUNK : null);
+      if (horizonOffset !== null) {
+        this._prefetchAhead(part, horizonOffset, PREFETCH_AHEAD, state);
       }
     };
     launch();
