@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.1)
+# TeleCloud Drive (v1.5.2)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,12 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.1
+## What's New in v1.5.2
+- **True HTTP/1.1 Multi-Socket Streaming & Uploads (`OkHttp` Fix)**: Forces separate `HTTP/1.1` TCP connections on `ParallelBlockPool` and chunk uploaders so Tailscale Funnel never coalesces 6 parallel streams onto a single throttled HTTP/2 socket (`~4.8x` faster than HTTP/2 multiplexing), plus `8`-block prefetch (`18 MB` pool) and `20s–90s` `DefaultLoadControl`.
+- **Optional Direct HTTPS (`DIRECT_HTTPS_DOMAIN`, Built-In Let's Encrypt `tls-alpn-01`)**: Self-hosted Ubuntu/Linux servers with port `443` open can serve trusted HTTPS directly with zero relay bottleneck (`~25 MB/s` VM → Telegram), alongside an in-app **Server URL** switcher in Android Settings.
+- **Automatic Missing Thumbnails & Video Extraction Fallback**: Android `generateLocalThumbJpeg` adds `ParcelFileDescriptor` + `getScaledFrameAtTime` fallbacks, Web `makeThumbFromUrl` switches to `preload='auto'`, and Drive folders automatically fill missing photo/video thumbnails quietly on load.
+
+## Highlights from v1.5.1
 - **6-Lane Parallel ExoPlayer Streaming (`ParallelRangeDataSource`) & Faster Multi-Lane Uploads**: Overcomes single-TCP relay bottlenecks with 6 parallel `1 MB` Range prefetch workers + `12 MB` LRU block pool on Android video playback (`15s–60s` fast-start `DefaultLoadControl`), `4–6` parallel `3 MB` client upload lanes, `12x` Telegram upload concurrency (`6 MiB` in flight), and `8x` parallel Telegram download slices (`32 MiB` server LRU cache).
 - **Reliable Background Android Uploads & Graceful Crash Guard**: Acquires `PARTIAL_WAKE_LOCK` + `WifiLock` during active transfers (`START_STICKY`), auto-recovers expired/restarted chunk sessions (`404`) mid-transfer, and prevents unawaited parallel Telegram stream rejections from terminating the Node server.
 - **Non-Blocking Async Encrypt / Decrypt (`> 15 MB`) & Clear Vault Unlock 2FA Feedback**: Converts large files (`> 15 MB`) asynchronously on `/api/fs/set-encrypted` so reverse-proxy timeouts never occur, surfaces locked-Vault `403` messages in the player, and auto-sends + clearly labels **Telegram OTP (No Carrier SMS — delivered in Telegram Saved Messages / DM)**.

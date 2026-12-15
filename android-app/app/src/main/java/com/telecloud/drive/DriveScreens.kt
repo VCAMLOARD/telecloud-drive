@@ -222,6 +222,47 @@ private fun bitmapToThumbJpeg(src: Bitmap?, maxDim: Int = 320): ByteArray? {
     }
 }
 
+private fun generateAndUploadEntryThumb(api: ApiClient, e: DriveEntry): Boolean {
+    return try {
+        val signed = api.signUrls(e.path)
+        val jpg = if (e.ext in SyncRule.IMAGE_EXTS) {
+            val bytes = api.fetchBinaryUrl(signed.streamUrl) ?: return false
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            var sample = 1
+            while (opts.outWidth / sample > 640 || opts.outHeight / sample > 640) sample *= 2
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            val out = bitmapToThumbJpeg(bmp)
+            bmp?.recycle()
+            out
+        } else {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(signed.streamUrl, emptyMap())
+                var fr = mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: mmr.getFrameAtTime(-1L)
+                if (fr == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    fr = try {
+                        mmr.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
+                    } catch (_: Exception) { null }
+                }
+                val out = bitmapToThumbJpeg(fr)
+                fr?.recycle()
+                out
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
+        }
+        if (jpg != null) {
+            api.uploadThumb(e.path, jpg)
+            true
+        } else false
+    } catch (_: Exception) {
+        false
+    }
+}
+
 private fun randomSharePassword(len: Int = 10): String {
     val chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
     val rnd = SecureRandom()
@@ -448,6 +489,31 @@ fun DriveExplorerTab(
     }
 
     LaunchedEffect(Unit) { reload("/") }
+
+    LaunchedEffect(currentPath, entries, viewerData == null, serverStatus?.vaultUnlocked) {
+        if (viewerData != null || generatingThumbs) return@LaunchedEffect
+        val unlocked = serverStatus?.vaultUnlocked == true
+        val missing = entries.filter {
+            !it.isDir && !it.hasThumb && (!it.encrypted || unlocked) &&
+                (it.ext in SyncRule.IMAGE_EXTS || it.ext in SyncRule.VIDEO_EXTS)
+        }.take(8)
+        if (missing.isEmpty()) return@LaunchedEffect
+        val count = withContext(Dispatchers.IO) {
+            var done = 0
+            for (item in missing) {
+                if (generateAndUploadEntryThumb(api, item)) done++
+            }
+            done
+        }
+        if (count > 0 && viewerData == null) {
+            try {
+                val refreshed = withContext(Dispatchers.IO) {
+                    if (searchQuery.isNotBlank()) api.search(searchQuery, currentPath, aiSearchEnabled) else api.list(currentPath)
+                }
+                entries = refreshed
+            } catch (_: Exception) {}
+        }
+    }
     LaunchedEffect(snap.completedVersion) {
         if (snap.completedVersion > 0) reload(currentPath)
     }
@@ -648,36 +714,7 @@ fun DriveExplorerTab(
                         var done = 0
                         withContext(Dispatchers.IO) {
                             for (e in targets) {
-                                try {
-                                    val signed = api.signUrls(e.path)
-                                    val jpg = if (e.ext in SyncRule.IMAGE_EXTS) {
-                                        val bytes = api.fetchBinaryUrl(signed.streamUrl) ?: continue
-                                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                                        var sample = 1
-                                        while (opts.outWidth / sample > 640 || opts.outHeight / sample > 640) sample *= 2
-                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-                                        val out = bitmapToThumbJpeg(bmp)
-                                        bmp?.recycle()
-                                        out
-                                    } else {
-                                        val mmr = MediaMetadataRetriever()
-                                        try {
-                                            mmr.setDataSource(signed.streamUrl, emptyMap())
-                                            val fr = mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                                ?: mmr.getFrameAtTime(0L)
-                                            val out = bitmapToThumbJpeg(fr)
-                                            fr?.recycle()
-                                            out
-                                        } finally {
-                                            try { mmr.release() } catch (_: Exception) {}
-                                        }
-                                    }
-                                    if (jpg != null) {
-                                        api.uploadThumb(e.path, jpg)
-                                        done++
-                                    }
-                                } catch (_: Exception) {}
+                                if (generateAndUploadEntryThumb(api, e)) done++
                             }
                         }
                         generatingThumbs = false
@@ -2131,6 +2168,7 @@ fun BackupAndSettingsTab(
     var aiEnabledInput by remember { mutableStateOf(true) }
     var aiKeyInput by remember { mutableStateOf("") }
     var aiModelInput by remember { mutableStateOf("gemini-4-hydrogen") }
+    var serverUrlInput by remember { mutableStateOf(prefs.serverUrl) }
 
     fun loadStatus() {
         scope.launch {
@@ -2452,10 +2490,35 @@ fun BackupAndSettingsTab(
             }
         }
 
-        // 6. Share Installer Links, WebDAV & Sign Out
+        // 6. Server URL, Share Installer Links, WebDAV & Sign Out
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("WebDAV, Share Apps & Account (${status?.username ?: prefs.username})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("Server URL, WebDAV & Account (${status?.username ?: prefs.username})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = serverUrlInput,
+                    onValueChange = { serverUrlInput = it },
+                    label = { Text("Server HTTPS URL (switch without signing out)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(onClick = {
+                    val clean = serverUrlInput.trim().trimEnd('/')
+                    if (!clean.startsWith("http")) {
+                        onNotify("Enter a valid https:// URL")
+                        return@Button
+                    }
+                    scope.launch {
+                        try {
+                            val ver = withContext(Dispatchers.IO) { api.testHealthUrl(clean) }
+                            prefs.serverUrl = clean
+                            serverUrlInput = clean
+                            onNotify("Switched server URL (v$ver)!")
+                            loadStatus()
+                        } catch (e: Exception) {
+                            onNotify("Could not reach server: ${e.message}")
+                        }
+                    }
+                }) { Text("Test & Save Server URL") }
                 val dav = status?.webdavUrl ?: "${prefs.serverUrl}/webdav/"
                 val apkLink = "${prefs.serverUrl}/downloads/TeleCloud.apk"
                 val winLink = "${prefs.serverUrl}/downloads/TeleCloud-Windows11-VirtualDrive.zip"

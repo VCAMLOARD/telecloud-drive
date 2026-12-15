@@ -70,6 +70,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
@@ -186,11 +187,12 @@ fun ZeroDownloadViewerDialog(
 private class ParallelBlockPool(private val streamUrl: String) {
     companion object {
         const val BLOCK_SIZE = 1024L * 1024L // 1 MB per HTTP Range request
-        const val PREFETCH_BLOCKS = 5        // Active + 5 prefetch = 6 parallel Tailscale Funnel lanes
-        const val MAX_CACHED_BLOCKS = 12     // Cap RAM at ~12 MB
+        const val PREFETCH_BLOCKS = 8        // Fetch up to 8 blocks ahead across 6 independent HTTP/1.1 connections
+        const val MAX_CACHED_BLOCKS = 18     // Cap RAM at ~18 MB
     }
 
     private val client = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -389,7 +391,7 @@ private fun ExoStreamPlayer(streamUrl: String) {
     val blockPool = remember(streamUrl) { ParallelBlockPool(streamUrl) }
     val exoPlayer = remember(streamUrl) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 60_000, 1_500, 2_000)
+            .setBufferDurationsMs(20_000, 90_000, 3_000, 5_000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val parallelFactory = DataSource.Factory { ParallelRangeDataSource(blockPool) }

@@ -291,25 +291,32 @@ async function makeThumbFromUrl(url, isVideo) {
   }
   return new Promise((resolve) => {
     const vid = document.createElement('video');
+    vid.crossOrigin = 'anonymous';
     vid.muted = true;
     vid.playsInline = true;
-    vid.preload = 'metadata';
+    vid.preload = 'auto';
     const cleanup = () => { try { vid.src = ''; vid.load(); } catch {} };
-    const timer = setTimeout(() => { cleanup(); resolve(null); }, 15000);
-    vid.onloadeddata = () => {
-      try {
-        const target = Number.isFinite(vid.duration) && vid.duration > 1.5 ? Math.min(1.5, vid.duration * 0.25) : 0.1;
-        vid.currentTime = target;
-      } catch {
-        clearTimeout(timer); cleanup(); resolve(null);
-      }
-    };
-    vid.onseeked = async () => {
+    const timer = setTimeout(() => { cleanup(); resolve(null); }, 20000);
+    let captured = false;
+    const captureNow = async () => {
+      if (captured) return;
+      if (!vid.videoWidth || !vid.videoHeight) return;
+      captured = true;
       clearTimeout(timer);
       const blob = await canvasToJpegBlob(vid.videoWidth, vid.videoHeight, (ctx, w, h) => ctx.drawImage(vid, 0, 0, w, h));
       cleanup();
       resolve(blob);
     };
+    vid.onloadeddata = () => {
+      try {
+        const target = Number.isFinite(vid.duration) && vid.duration > 1.5 ? Math.min(1.5, vid.duration * 0.25) : 0.05;
+        if (target <= 0.06) captureNow();
+        else vid.currentTime = target;
+      } catch {
+        captureNow().catch(() => { clearTimeout(timer); cleanup(); resolve(null); });
+      }
+    };
+    vid.onseeked = () => { captureNow().catch(() => { clearTimeout(timer); cleanup(); resolve(null); }); };
     vid.onerror = () => { clearTimeout(timer); cleanup(); resolve(null); };
     vid.src = url;
   });
@@ -527,6 +534,31 @@ function renderEntries(entries) {
   }
 }
 
+let autoThumbBusy = false;
+async function autoFillMissingThumbs(dirPath, entries) {
+  if (autoThumbBusy) return;
+  const targets = entries.filter((e) => e.type === 'file' && !e.hasThumb && !e.encrypted && (IMAGE_EXTS.has(extOf(e.name)) || VIDEO_EXTS.has(extOf(e.name)))).slice(0, 6);
+  if (!targets.length) return;
+  autoThumbBusy = true;
+  let updated = 0;
+  try {
+    for (const e of targets) {
+      if (currentPath !== dirPath) break;
+      try {
+        const signed = await api('/api/fs/sign', { method: 'POST', json: { path: e.path } });
+        const blob = await makeThumbFromUrl(signed.streamUrl, VIDEO_EXTS.has(extOf(e.name)));
+        if (blob && await uploadThumbBlob(e.path, blob)) updated++;
+      } catch {}
+    }
+    if (updated > 0 && currentPath === dirPath) {
+      const refreshed = await api(`/api/fs/list?path=${encodeURIComponent(dirPath)}`);
+      if (currentPath === dirPath) renderEntries(refreshed.entries);
+    }
+  } finally {
+    autoThumbBusy = false;
+  }
+}
+
 async function loadDir(dirPath = currentPath) {
   activePersonFilter = null;
   const data = await api(`/api/fs/list?path=${encodeURIComponent(dirPath)}`);
@@ -534,6 +566,7 @@ async function loadDir(dirPath = currentPath) {
   renderBreadcrumbs();
   renderPeopleStrip();
   renderEntries(data.entries);
+  autoFillMissingThumbs(data.path, data.entries).catch(() => {});
 }
 
 async function openPreview(entry) {

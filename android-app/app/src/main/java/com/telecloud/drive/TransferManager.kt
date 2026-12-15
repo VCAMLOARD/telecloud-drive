@@ -568,9 +568,27 @@ object TransferManager {
         if (ext in SyncRule.VIDEO_EXTS) {
             val retriever = MediaMetadataRetriever()
             return try {
-                retriever.setDataSource(context, uri)
-                val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.getFrameAtTime(0L)
+                var sourceReady = false
+                try {
+                    retriever.setDataSource(context, uri)
+                    sourceReady = true
+                } catch (_: Exception) {
+                    try {
+                        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            retriever.setDataSource(pfd.fileDescriptor)
+                            sourceReady = true
+                        }
+                    } catch (_: Exception) {}
+                }
+                if (!sourceReady) return null
+                var frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(-1L)
+                if (frame == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    frame = try {
+                        retriever.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
+                    } catch (_: Exception) { null }
+                }
                 val out = scaleBitmapToJpeg(frame)
                 frame?.recycle()
                 out

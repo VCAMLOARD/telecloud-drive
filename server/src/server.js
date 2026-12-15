@@ -10,11 +10,15 @@ const { getMime, serveStream, servePreview } = require('./preview');
 const { buildExportPlan, streamExportPart } = require('./zip-stream');
 const { MOUNT_PREFIX } = require('./webdav-handler');
 const { WorkspaceManager } = require('./user-context');
+const { DirectHttpsManager } = require('./direct-https');
 
 const DATA_DIR = path.resolve(process.env.TELECLOUD_DATA_DIR || path.join(__dirname, '..', 'data'));
 const PUBLIC_DIR = path.resolve(path.join(__dirname, '..', 'public'));
 const PORT = Number(process.env.PORT || 3090);
 const HOST = process.env.HOST || '127.0.0.1';
+const DIRECT_HTTPS_DOMAIN = String(process.env.DIRECT_HTTPS_DOMAIN || '').trim();
+const DIRECT_HTTPS_HOST = String(process.env.DIRECT_HTTPS_HOST || '0.0.0.0').trim();
+const DIRECT_HTTPS_PORT = Number(process.env.DIRECT_HTTPS_PORT || 3443);
 
 const log = (...args) => {
   const ts = new Date().toISOString();
@@ -129,7 +133,8 @@ function serveStaticFile(req, res, pathname) {
 }
 
 function originOf(req) {
-  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const fwd = req.headers['x-forwarded-proto'];
+  const proto = fwd ? String(fwd).split(',')[0].trim() : (req.socket && req.socket.encrypted ? 'https' : 'http');
   const host = req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`;
   return `${proto}://${host}`;
 }
@@ -148,10 +153,11 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.1',
+      version: '1.5.2',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
+      directHttps: directHttps ? directHttps.status() : { enabled: false },
     });
   }
 
@@ -1095,7 +1101,7 @@ async function handleApi(req, res, u) {
   return sendJson(res, 404, { error: 'API endpoint not found' });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   try {
     const u = new URL(req.url, 'http://localhost');
 
@@ -1147,7 +1153,10 @@ const server = http.createServer(async (req, res) => {
       res.destroy(e);
     }
   }
-});
+}
+
+const server = http.createServer(handleRequest);
+let directHttps = null;
 
 server.requestTimeout = 0;
 server.headersTimeout = 60000;
@@ -1163,8 +1172,20 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.1 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.2 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
+
+  if (DIRECT_HTTPS_DOMAIN) {
+    directHttps = new DirectHttpsManager({
+      dataDir: DATA_DIR,
+      domain: DIRECT_HTTPS_DOMAIN,
+      host: DIRECT_HTTPS_HOST,
+      port: DIRECT_HTTPS_PORT,
+      requestHandler: handleRequest,
+      log,
+    });
+    directHttps.start();
+  }
 }
 
 process.on('unhandledRejection', (err) => {
@@ -1181,6 +1202,7 @@ boot().catch((e) => {
 });
 
 process.on('SIGTERM', async () => {
+  if (directHttps) directHttps.close();
   await manager.shutdownAll();
   server.close(() => process.exit(0));
 });

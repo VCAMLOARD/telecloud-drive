@@ -5,6 +5,7 @@ import okhttp3.Dispatcher
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -19,7 +20,8 @@ import java.util.concurrent.TimeUnit
 class ApiClient(private val prefs: AppPrefs) {
 
     private val client = OkHttpClient.Builder()
-        .dispatcher(Dispatcher().apply { maxRequests = 16; maxRequestsPerHost = 10 })
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dispatcher(Dispatcher().apply { maxRequests = 24; maxRequestsPerHost = 12 })
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(300, TimeUnit.SECONDS)
         .writeTimeout(300, TimeUnit.SECONDS)
@@ -74,6 +76,17 @@ class ApiClient(private val prefs: AppPrefs) {
             .delete()
             .build()
         return execJson(req)
+    }
+
+    fun testHealthUrl(serverUrl: String): String {
+        val clean = serverUrl.trim().trimEnd('/')
+        val req = Request.Builder().url("$clean/api/health").get().build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: "{}"
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            val o = JSONObject(raw)
+            return o.optString("version", "ok")
+        }
     }
 
     fun login(serverUrl: String, username: String, password: String): String {
