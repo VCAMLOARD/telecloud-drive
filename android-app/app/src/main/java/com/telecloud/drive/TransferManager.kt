@@ -35,10 +35,28 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+data class TransferQueueItem(
+    val label: String,
+    val targetPath: String,
+    val size: Long,
+    val urgent: Boolean = false,
+    val isDownload: Boolean = false
+)
+
+data class TransferHistoryItem(
+    val label: String,
+    val targetPath: String,
+    val size: Long,
+    val status: String,
+    val ok: Boolean,
+    val timestampMs: Long
+)
+
 data class TransferSnapshot(
     val active: Boolean = false,
     val isDownload: Boolean = false,
     val activeLabel: String = "",
+    val activeTargetPath: String = "",
     val isUrgent: Boolean = false,
     val doneBytes: Long = 0L,
     val totalBytes: Long = 0L,
@@ -52,6 +70,8 @@ data class TransferSnapshot(
     val statusNote: String = "",
     val lastError: String? = null,
     val lastResultNote: String = "",
+    val upcomingQueue: List<TransferQueueItem> = emptyList(),
+    val recentHistory: List<TransferHistoryItem> = emptyList(),
     val completedVersion: Int = 0
 )
 
@@ -114,6 +134,39 @@ object TransferManager {
         _state.value = _state.value.copy(lastError = null, lastResultNote = "", statusNote = "")
     }
 
+    fun clearHistory() {
+        synchronized(lock) {
+            historyLog.clear()
+            _state.value = _state.value.copy(recentHistory = emptyList(), lastError = null, lastResultNote = "")
+        }
+    }
+
+    private val historyLog = ArrayDeque<TransferHistoryItem>()
+
+    private fun recordHistoryLocked(item: TransferHistoryItem) {
+        historyLog.addFirst(item)
+        while (historyLog.size > 30) historyLog.removeLast()
+    }
+
+    private fun buildUpcomingLocked(): List<TransferQueueItem> {
+        val out = ArrayList<TransferQueueItem>(40)
+        for (u in urgentUploads) {
+            if (out.size >= 40) break
+            out.add(TransferQueueItem(u.name, u.targetPath, u.size, urgent = true, isDownload = false))
+        }
+        for (d in downloadQueue) {
+            if (out.size >= 40) break
+            out.add(TransferQueueItem(d.fileName, "Downloads/${d.subFolder}", d.expectedSize, urgent = false, isDownload = true))
+        }
+        for (n in normalUploads) {
+            if (out.size >= 40) break
+            out.add(TransferQueueItem(n.name, n.targetPath, n.size, urgent = false, isDownload = false))
+        }
+        return out
+    }
+
+    private fun snapshotHistoryLocked(): List<TransferHistoryItem> = historyLog.toList()
+
     private fun startServiceIfNeeded(context: Context) {
         try {
             val intent = Intent(context.applicationContext, TransferService::class.java)
@@ -147,6 +200,7 @@ object TransferManager {
             }
             _state.value = _state.value.copy(
                 queuedCount = totalQueuedCountLocked(),
+                upcomingQueue = buildUpcomingLocked(),
                 lastError = null,
                 lastResultNote = ""
             )
@@ -169,6 +223,7 @@ object TransferManager {
             downloadQueue.addLast(DownloadJob(url, fileName, subFolder, mimeType, expectedSize))
             _state.value = _state.value.copy(
                 queuedCount = totalQueuedCountLocked(),
+                upcomingQueue = buildUpcomingLocked(),
                 lastError = null,
                 lastResultNote = ""
             )
@@ -240,6 +295,9 @@ object TransferManager {
         var skipped = 0
         for (rule in rules) {
             try {
+                if (_state.value.active && _state.value.activeLabel.startsWith("Scanning")) {
+                    _state.value = _state.value.copy(statusNote = "Scanning ${rule.name}...")
+                }
                 val rootDoc = DocumentFile.fromTreeUri(context, Uri.parse(rule.treeUri))
                 if (rootDoc == null || !rootDoc.exists() || !rootDoc.canRead()) {
                     unreadable.add(rule.name)
@@ -324,22 +382,74 @@ object TransferManager {
 
         val api = ApiClient(prefs)
         val db = SyncLedgerDb(appCtx)
+        _state.value = _state.value.copy(
+            active = true,
+            activeLabel = "Scheduled folder scan...",
+            activeTargetPath = "",
+            statusNote = "Checking auto-sync folders...",
+            lastError = null
+        )
         val scanRes = collectUnsyncedJobs(appCtx, api, db, rules, allowMobileData = !prefs.wifiOnly)
         var uploaded = 0
         var failed = 0
-        for (job in scanRes.jobs) {
-            if (haltedFlag) break
-            try {
-                executeResumableUpload(appCtx, prefs, api, db, job)
-                uploaded++
-            } catch (_: Exception) {
-                failed++
+        if (scanRes.jobs.isNotEmpty()) startServiceIfNeeded(appCtx)
+        try {
+            for ((idx, job) in scanRes.jobs.withIndex()) {
+                if (haltedFlag) break
+                val remainingList = scanRes.jobs.drop(idx + 1).take(40).map {
+                    TransferQueueItem(it.name, it.targetPath, it.size, urgent = it.urgent, isDownload = false)
+                }
+                val remainingCnt = (scanRes.jobs.size - idx - 1).coerceAtLeast(0)
+                _state.value = _state.value.copy(
+                    active = true,
+                    isDownload = false,
+                    activeLabel = job.name,
+                    activeTargetPath = job.targetPath,
+                    isUrgent = job.urgent,
+                    doneBytes = 0L,
+                    totalBytes = job.size.coerceAtLeast(0L),
+                    queuedCount = remainingCnt,
+                    upcomingQueue = remainingList,
+                    startedAtMs = System.currentTimeMillis(),
+                    etaSeconds = -1L,
+                    statusNote = "Auto-sync uploading..."
+                )
+                try {
+                    executeResumableUpload(appCtx, prefs, api, db, job)
+                    uploaded++
+                    synchronized(lock) {
+                        recordHistoryLocked(TransferHistoryItem(job.name, job.targetPath, job.size, "Auto-synced", true, System.currentTimeMillis()))
+                    }
+                    _state.value = _state.value.copy(
+                        recentHistory = synchronized(lock) { snapshotHistoryLocked() },
+                        completedVersion = _state.value.completedVersion + 1
+                    )
+                } catch (e: Exception) {
+                    failed++
+                    synchronized(lock) {
+                        recordHistoryLocked(TransferHistoryItem(job.name, job.targetPath, job.size, e.message ?: "Failed", false, System.currentTimeMillis()))
+                    }
+                    _state.value = _state.value.copy(
+                        recentHistory = synchronized(lock) { snapshotHistoryLocked() }
+                    )
+                }
+            }
+        } finally {
+            val summary = "Synced: $uploaded uploaded, ${scanRes.skipped} unchanged" +
+                if (failed > 0) ", $failed failed" else ""
+            prefs.lastSyncSummary = summary
+            val keepBusy = synchronized(lock) { workerRunning.get() || totalQueuedCountLocked() > 0 }
+            if (!keepBusy) {
+                _state.value = TransferSnapshot(
+                    active = false,
+                    statusNote = summary,
+                    lastResultNote = if (uploaded > 0 || failed > 0) summary else "",
+                    recentHistory = synchronized(lock) { snapshotHistoryLocked() },
+                    completedVersion = _state.value.completedVersion
+                )
             }
         }
-        val summary = "Synced: $uploaded uploaded, ${scanRes.skipped} unchanged" +
-            if (failed > 0) ", $failed failed" else ""
-        prefs.lastSyncSummary = summary
-        return summary
+        return prefs.lastSyncSummary
     }
 
     fun pauseAll() {
@@ -373,6 +483,7 @@ object TransferManager {
         _state.value = TransferSnapshot(
             active = false,
             statusNote = "Transfers halted",
+            recentHistory = synchronized(lock) { snapshotHistoryLocked() },
             completedVersion = _state.value.completedVersion
         )
     }
@@ -391,6 +502,8 @@ object TransferManager {
                     var nextUpload: UploadJob? = null
                     var nextDownload: DownloadJob? = null
                     var remaining = 0
+                    var upcomingSnap: List<TransferQueueItem> = emptyList()
+                    var historySnap: List<TransferHistoryItem> = emptyList()
                     synchronized(lock) {
                         when {
                             urgentUploads.isNotEmpty() -> nextUpload = urgentUploads.removeFirst()
@@ -398,6 +511,8 @@ object TransferManager {
                             normalUploads.isNotEmpty() -> nextUpload = normalUploads.removeFirst()
                         }
                         remaining = totalQueuedCountLocked()
+                        upcomingSnap = buildUpcomingLocked()
+                        historySnap = snapshotHistoryLocked()
                     }
                     if (nextUpload == null && nextDownload == null) break
 
@@ -407,10 +522,13 @@ object TransferManager {
                             active = true,
                             isDownload = false,
                             activeLabel = job.name,
+                            activeTargetPath = job.targetPath,
                             isUrgent = job.urgent,
                             doneBytes = 0L,
                             totalBytes = job.size.coerceAtLeast(0L),
                             queuedCount = remaining,
+                            upcomingQueue = upcomingSnap,
+                            recentHistory = historySnap,
                             paused = pausedFlag,
                             waitingForWifi = false,
                             upSpeedBps = 0L,
@@ -422,7 +540,12 @@ object TransferManager {
                         try {
                             executeResumableUpload(appCtx, prefs, api, db, job)
                             uploadedInRun++
+                            val updatedHist = synchronized(lock) {
+                                recordHistoryLocked(TransferHistoryItem(job.name, job.targetPath, job.size, "Uploaded", true, System.currentTimeMillis()))
+                                snapshotHistoryLocked()
+                            }
                             _state.value = _state.value.copy(
+                                recentHistory = updatedHist,
                                 completedVersion = _state.value.completedVersion + 1
                             )
                             if (job.ruleId != null) {
@@ -432,7 +555,15 @@ object TransferManager {
                             if (!haltedFlag) {
                                 val msg = "Failed ${job.name}: ${e.message ?: "Error"}"
                                 lastBatchErr = msg
-                                _state.value = _state.value.copy(statusNote = msg, lastError = msg)
+                                val updatedHist = synchronized(lock) {
+                                    recordHistoryLocked(TransferHistoryItem(job.name, job.targetPath, job.size, e.message ?: "Failed", false, System.currentTimeMillis()))
+                                    snapshotHistoryLocked()
+                                }
+                                _state.value = _state.value.copy(
+                                    statusNote = msg,
+                                    lastError = msg,
+                                    recentHistory = updatedHist
+                                )
                             }
                         }
                     } else if (nextDownload != null) {
@@ -441,10 +572,13 @@ object TransferManager {
                             active = true,
                             isDownload = true,
                             activeLabel = dl.fileName,
+                            activeTargetPath = "Downloads/${dl.subFolder}",
                             isUrgent = false,
                             doneBytes = 0L,
                             totalBytes = dl.expectedSize,
                             queuedCount = remaining,
+                            upcomingQueue = upcomingSnap,
+                            recentHistory = historySnap,
                             paused = pausedFlag,
                             waitingForWifi = false,
                             upSpeedBps = 0L,
@@ -455,16 +589,29 @@ object TransferManager {
                         )
                         try {
                             executeDownload(appCtx, api, dl)
+                            val updatedHist = synchronized(lock) {
+                                recordHistoryLocked(TransferHistoryItem(dl.fileName, "Downloads/${dl.subFolder}", dl.expectedSize, "Saved", true, System.currentTimeMillis()))
+                                snapshotHistoryLocked()
+                            }
                             _state.value = _state.value.copy(
                                 statusNote = "Saved ${dl.fileName}",
                                 lastResultNote = "Saved ${dl.fileName}",
+                                recentHistory = updatedHist,
                                 completedVersion = _state.value.completedVersion + 1
                             )
                         } catch (e: Exception) {
                             if (!haltedFlag) {
                                 val msg = "Download failed: ${e.message ?: "Error"}"
                                 lastBatchErr = msg
-                                _state.value = _state.value.copy(statusNote = msg, lastError = msg)
+                                val updatedHist = synchronized(lock) {
+                                    recordHistoryLocked(TransferHistoryItem(dl.fileName, "Downloads/${dl.subFolder}", dl.expectedSize, e.message ?: "Failed", false, System.currentTimeMillis()))
+                                    snapshotHistoryLocked()
+                                }
+                                _state.value = _state.value.copy(
+                                    statusNote = msg,
+                                    lastError = msg,
+                                    recentHistory = updatedHist
+                                )
                             }
                         }
                     }
@@ -488,6 +635,7 @@ object TransferManager {
                     statusNote = if (haltedFlag) "Halted" else (finalErr ?: finalNote),
                     lastError = finalErr,
                     lastResultNote = finalNote,
+                    recentHistory = synchronized(lock) { snapshotHistoryLocked() },
                     completedVersion = finalVer
                 )
                 // Re-check queue in case item arrived during finally

@@ -69,6 +69,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.Visibility
@@ -294,32 +295,192 @@ private fun sortEntriesList(entries: List<DriveEntry>, sortMode: String): List<D
 }
 
 @Composable
+fun TransferActivityDialog(onDismiss: () -> Unit) {
+    val snap by TransferManager.state.collectAsState()
+    val df = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                when {
+                    snap.active && snap.isDownload -> "↓ Active Download & Queue"
+                    snap.active -> "↑ Active Upload & Queue"
+                    else -> "Transfers & Upload Activity"
+                }
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().height(380.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (snap.active || snap.paused || snap.waitingForWifi) {
+                    val pct = if (snap.totalBytes > 0L) (snap.doneBytes.toFloat() / snap.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                    val pctTxt = if (snap.totalBytes > 0L) String.format(Locale.US, "%.1f%%", pct * 100f) else "..."
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                (if (snap.isDownload) "↓ Saving: " else "↑ Uploading: ") + snap.activeLabel.ifBlank { "Working..." },
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            if (snap.activeTargetPath.isNotBlank()) {
+                                Text("→ ${snap.activeTargetPath}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            }
+                            Text(
+                                "$pctTxt • ${formatBytes(snap.doneBytes)} / ${if (snap.totalBytes > 0L) formatBytes(snap.totalBytes) else "?"} • ${snap.statusNote}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF38BDF8)
+                            )
+                            LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { if (snap.paused) TransferManager.resumeAll() else TransferManager.pauseAll() }) {
+                                    Text(if (snap.paused) "Resume" else "Pause")
+                                }
+                                OutlinedButton(
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
+                                    onClick = { TransferManager.haltAll() }
+                                ) { Text("Stop All") }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        "Nothing is uploading or downloading right now.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+
+                if (snap.upcomingQueue.isNotEmpty() || snap.queuedCount > 0) {
+                    Text(
+                        "Queued Next (${maxOf(snap.queuedCount, snap.upcomingQueue.size)}):",
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF38BDF8)
+                    )
+                    snap.upcomingQueue.forEach { q ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF1E293B))
+                                .padding(8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text((if (q.urgent) "⚡ " else if (q.isDownload) "↓ " else "↑ ") + q.label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                                Text("→ ${q.targetPath}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (q.size > 0L) formatBytes(q.size) else "...", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Recent Activity (${snap.recentHistory.size}):", fontWeight = FontWeight.SemiBold)
+                    if (snap.recentHistory.isNotEmpty()) {
+                        TextButton(onClick = { TransferManager.clearHistory() }) { Text("Clear") }
+                    }
+                }
+                if (snap.recentHistory.isEmpty()) {
+                    Text("No completed or failed transfers in this session yet.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF64748B))
+                } else {
+                    snap.recentHistory.forEach { h ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (h.ok) Color(0xFF0F241D) else Color(0xFF2B1418))
+                                .padding(8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    (if (h.ok) "✓ " else "✗ ") + h.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = if (h.ok) Color(0xFF86EFAC) else Color(0xFFFCA5A5),
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    "→ ${h.targetPath} • ${h.status} • ${df.format(Date(h.timestampMs))}",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                            if (h.size > 0L) {
+                                Spacer(Modifier.width(6.dp))
+                                Text(formatBytes(h.size), style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}
+
+@Composable
 fun LiveTransferBanner() {
     val snap by TransferManager.state.collectAsState()
+    var showActivity by remember { mutableStateOf(false) }
     val hasActive = snap.active || snap.paused || snap.queuedCount > 0 || snap.waitingForWifi
-    val hasNotice = snap.lastError != null || snap.lastResultNote.isNotBlank()
-    if (!hasActive && !hasNotice) return
 
     if (!hasActive) {
         val isErr = snap.lastError != null
+        val isNotice = isErr || snap.lastResultNote.isNotBlank()
         Card(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-            colors = CardDefaults.cardColors(containerColor = if (isErr) Color(0xFF3B1518) else Color(0xFF132A22))
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable { showActivity = true },
+            colors = CardDefaults.cardColors(
+                containerColor = when {
+                    isErr -> Color(0xFF3B1518)
+                    isNotice -> Color(0xFF132A22)
+                    else -> Color(0xFF111827)
+                }
+            )
         ) {
             Row(
-                modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = snap.lastError ?: snap.lastResultNote,
-                    color = if (isErr) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+                    text = when {
+                        isErr -> "✗ ${snap.lastError}"
+                        snap.lastResultNote.isNotBlank() -> "✓ ${snap.lastResultNote}"
+                        else -> "☁ Idle — Nothing uploading right now"
+                    },
+                    color = when {
+                        isErr -> Color(0xFFFCA5A5)
+                        isNotice -> Color(0xFF86EFAC)
+                        else -> Color(0xFF94A3B8)
+                    },
                     style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = { TransferManager.dismissNotice() }) { Text("Dismiss") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { showActivity = true }) {
+                        Text(if (snap.recentHistory.isNotEmpty()) "Activity (${snap.recentHistory.size})" else "Activity")
+                    }
+                    if (isNotice) {
+                        TextButton(onClick = { TransferManager.dismissNotice() }) { Text("Dismiss") }
+                    }
+                }
             }
         }
+        if (showActivity) TransferActivityDialog(onDismiss = { showActivity = false })
         return
     }
 
@@ -336,18 +497,28 @@ fun LiveTransferBanner() {
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).clickable { showActivity = true },
         colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val prefix = if (snap.isUrgent) "⚡ " else if (snap.isDownload) "↓ Saving: " else "↑ Uploading: "
                     Text(
-                        text = (if (snap.isUrgent) "⚡ " else "") + snap.activeLabel.ifBlank { "Transferring..." },
+                        text = prefix + snap.activeLabel.ifBlank { "Transferring..." },
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (snap.activeTargetPath.isNotBlank()) {
+                        Text(
+                            text = "→ ${snap.activeTargetPath}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF94A3B8),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     val metaParts = buildList {
                         add(pctText)
                         add("${formatBytes(snap.doneBytes)} / ${if (snap.totalBytes > 0L) formatBytes(snap.totalBytes) else "?"}")
@@ -361,6 +532,9 @@ fun LiveTransferBanner() {
                         style = MaterialTheme.typography.bodySmall,
                         color = if (snap.waitingForWifi) Color(0xFFFBBF24) else Color(0xFF38BDF8)
                     )
+                }
+                TextButton(onClick = { showActivity = true }) {
+                    Text(if (snap.queuedCount > 0) "Queue (${snap.queuedCount + 1})" else "Details")
                 }
                 IconButton(onClick = { if (snap.paused) TransferManager.resumeAll() else TransferManager.pauseAll() }) {
                     Icon(
@@ -382,6 +556,7 @@ fun LiveTransferBanner() {
             }
         }
     }
+    if (showActivity) TransferActivityDialog(onDismiss = { showActivity = false })
 }
 
 @Composable
@@ -436,6 +611,7 @@ fun DriveExplorerTab(
     var aiSearchEnabled by remember { mutableStateOf(false) }
     var askAiEntry by remember { mutableStateOf<DriveEntry?>(null) }
     var renderJobsList by remember { mutableStateOf<List<RenderJob>>(emptyList()) }
+    var showTopTransferActivity by remember { mutableStateOf(false) }
 
     fun reloadPeople() {
         scope.launch {
@@ -598,6 +774,13 @@ fun DriveExplorerTab(
                         )
                     }
                 }
+            }
+            IconButton(onClick = { showTopTransferActivity = true }) {
+                Icon(
+                    Icons.Default.SwapVert,
+                    contentDescription = "Uploads & Queue",
+                    tint = if (snap.active || snap.queuedCount > 0) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+                )
             }
             IconButton(onClick = { gridView = !gridView; prefs.gridView = gridView }) {
                 Icon(if (gridView) Icons.Default.ViewAgenda else Icons.Default.GridView, contentDescription = "Toggle View")
@@ -1987,6 +2170,10 @@ fun DriveExplorerTab(
                     TextButton(enabled = !clipBusy, onClick = { clipTargetEntries = emptyList() }) { Text("Cancel") }
                 }
             )
+        }
+
+        if (showTopTransferActivity) {
+            TransferActivityDialog(onDismiss = { showTopTransferActivity = false })
         }
 
         viewerData?.let { (entry, signed) ->

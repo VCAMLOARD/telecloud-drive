@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.5)
+# TeleCloud Drive (v1.5.6)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,12 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.5
+## What's New in v1.5.6
+- **Always-Visible Upload Status & Full Transfer Queue / Activity Viewer (`LiveTransferBanner`, `TransferActivityDialog`)**:
+  - `LiveTransferBanner()` now always displays clear status across all tabs (even when idle: `"Idle — Nothing uploading right now"`), shows the **exact filename + destination path (`→ /folder`)** when active, and opens a full **Transfers & Queue Dialog** showing active transfer, every upcoming queued file, and timestamped recent uploads/errors.
+  - Background/scheduled folder auto-sync (`runFolderSyncPass`) now reports live file/folder progress into `TransferManager.state` too, plus a permanent **`↕` Transfers** icon button sits in the Drive top bar.
+
+## Highlights from v1.5.5
 - **Fixed False "Waiting for Wi-Fi" at 100% / Metered Wi-Fi / VPN (`TransferManager.kt`)**: Detects `TRANSPORT_WIFI` / `TRANSPORT_ETHERNET` directly (including underlying Wi-Fi networks when VPN/Tailscale or hotspot metered flags are active), and checks `hasMoreToRead()` before the Wi-Fi gate so completed `100%` uploads always call `completeUpload` immediately instead of hanging at `100%`.
 
 ## Highlights from v1.5.4
