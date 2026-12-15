@@ -108,11 +108,16 @@ function Restart-WindowsExplorerShell {
     } catch {}
 }
 
-function Set-DriveIcon([string]$drive, [string]$label) {
+function Set-DriveIcon([string]$drive, [string]$label, [bool]$tryAdminHklm = $false) {
     $letter = $drive.TrimEnd(':', '\').ToUpper()
     $iconVal = "`"$AppIco`",0"
-    foreach ($hive in @("HKCU:\Software", "HKLM:\SOFTWARE")) {
-        $baseKey = "$hive\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+    $paths = @(
+        "HKCU:\Software\Classes\Applications\Explorer.exe\Drives\$letter",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter",
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+    )
+    $hklmOk = $false
+    foreach ($baseKey in $paths) {
         try {
             New-Item -Path "$baseKey\DefaultLabel" -Force -ErrorAction Stop | Out-Null
             Set-ItemProperty -Path "$baseKey\DefaultLabel" -Name "(Default)" -Value $label -ErrorAction Stop
@@ -120,6 +125,17 @@ function Set-DriveIcon([string]$drive, [string]$label) {
                 New-Item -Path "$baseKey\DefaultIcon" -Force -ErrorAction Stop | Out-Null
                 Set-ItemProperty -Path "$baseKey\DefaultIcon" -Name "(Default)" -Value $iconVal -ErrorAction Stop
             }
+            if ($baseKey -like "HKLM:*") { $hklmOk = $true }
+        } catch {}
+    }
+    if ($tryAdminHklm -and -not $hklmOk -and (Test-Path $AppIco)) {
+        try {
+            $safeIcon = $iconVal.Replace("'", "''")
+            $safeLabel = $label.Replace("'", "''")
+            $psCmd = "New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter\DefaultIcon','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter\DefaultLabel' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter\DefaultIcon' -Name '(Default)' -Value '$safeIcon'; Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter\DefaultLabel' -Name '(Default)' -Value '$safeLabel'"
+            $b64Cmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCmd))
+            $p = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $b64Cmd" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+            if ($p.ExitCode -eq 0) { Update-Log "Applied machine-wide DriveIcons icon for ${letter}:\ in This PC." }
         } catch {}
     }
     Refresh-ShellDrive $drive $true
@@ -127,8 +143,11 @@ function Set-DriveIcon([string]$drive, [string]$label) {
 
 function Remove-DriveIcon([string]$drive) {
     $letter = $drive.TrimEnd(':', '\').ToUpper()
-    foreach ($hive in @("HKCU:\Software", "HKLM:\SOFTWARE")) {
-        $baseKey = "$hive\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+    foreach ($baseKey in @(
+        "HKCU:\Software\Classes\Applications\Explorer.exe\Drives\$letter",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter",
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+    )) {
         try {
             if (Test-Path $baseKey) { Remove-Item -Path $baseKey -Recurse -Force -ErrorAction SilentlyContinue }
         } catch {}
@@ -332,6 +351,7 @@ function Mount-Drive {
         "--vfs-cache-mode", "full",
         "--vfs-cache-max-size", $cache,
         "--vfs-cache-max-age", "24h",
+        "--vfs-disk-space-total-size", "1T",
         "--vfs-read-chunk-size", "4M",
         "--vfs-read-chunk-size-limit", "32M",
         "--vfs-read-ahead", "16M",
@@ -770,9 +790,10 @@ $form.Controls.Add($chkAuto)
 
 $btnDeps    = Add-Button "1. Install WinFsp + Rclone" 20 255 235 36
 $btnMount   = Add-Button "2. Mount Virtual Drive"     270 255 235 36 $true
-$btnUnmount = Add-Button "Unmount Drive"              20 300 155 32
-$btnOpen    = Add-Button "Open in Explorer"           185 300 155 32
-$btnPurge   = Add-Button "Purge Smart Cache"          350 300 155 32
+$btnUnmount = Add-Button "Unmount Drive"              20 300 116 32
+$btnOpen    = Add-Button "Open Explorer"              143 300 116 32
+$btnApplyIcon = Add-Button "Apply Drive Icon"         266 300 116 32
+$btnPurge   = Add-Button "Purge Cache"                389 300 116 32
 $btnUpload      = Add-Button "Upload Large Files (4MB Resumable Chunks)" 20 342 295 36
 $btnPauseUpload = Add-Button "Pause Upload" 322 342 94 36
 $btnPauseUpload.Enabled = $false
@@ -804,6 +825,17 @@ $btnDeps.Add_Click({ Install-Dependencies })
 $btnMount.Add_Click({ Mount-Drive })
 $btnUnmount.Add_Click({ Unmount-Drive })
 $btnOpen.Add_Click({ Start-Process explorer.exe "$($cmbDrive.SelectedItem)\" })
+$btnApplyIcon.Add_Click({
+    $drv = $cmbDrive.SelectedItem.ToString()
+    if (Clear-GhostNetworkDrive $drv) { Update-Log "Cleared stale network mapping on $drv." }
+    Set-DriveIcon $drv "TeleCloud Drive" $true
+    $ans = [System.Windows.Forms.MessageBox]::Show("Drive icon updated for $drv`r`nRestart Windows Explorer now to display the mascot icon and storage bar in This PC?", "TeleCloud Drive", "YesNo", "Question")
+    if ($ans -eq "Yes") {
+        Restart-WindowsExplorerShell
+        Start-Sleep -Milliseconds 400
+        Set-DriveIcon $drv "TeleCloud Drive"
+    }
+})
 $btnPurge.Add_Click({
     if (Test-Path $CacheDir) { Remove-Item "$CacheDir\*" -Recurse -Force -ErrorAction SilentlyContinue }
     Update-Log "Smart local cache cleared."

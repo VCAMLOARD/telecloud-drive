@@ -823,7 +823,7 @@ class TelegramStorage {
     if (this.quotaPausedUntil > Date.now()) return;
     const partSize = typeof part === 'object' && Number.isFinite(part.size) ? part.size : null;
     for (let i = 0; i < count; i++) {
-      if (this._chunkInflight.size >= 14) break;
+      if (this._chunkInflight.size >= 10) break;
       const o = fromOffset + i * CHUNK;
       if (partSize !== null && o >= partSize) break;
       const ref = typeof part === 'object' ? part.chat : null;
@@ -853,27 +853,30 @@ class TelegramStorage {
     const state = {};
     const pending = [];
     let next = 0;
-    const launch = () => {
+    const isSmallBlockReq = offsets.length <= 2;
+    const launch = (allowPrefetch) => {
       while (pending.length < PARALLEL_DL && next < offsets.length) {
         const o = offsets[next++];
         const p = this._getChunk(part, o, state);
         p.catch(() => {}); // Prevent UnhandledPromiseRejection if stream aborts early
         pending.push({ o, p });
       }
+      if (!allowPrefetch) return;
       const horizonOffset = pending.length
         ? pending[pending.length - 1].o + CHUNK
         : (offsets.length > 0 ? offsets[offsets.length - 1] + CHUNK : null);
       if (horizonOffset !== null) {
-        this._prefetchAhead(part, horizonOffset, PREFETCH_AHEAD, state);
+        const pfCount = isSmallBlockReq ? 2 : 6;
+        this._prefetchAhead(part, horizonOffset, pfCount, state);
       }
     };
-    launch();
+    launch(false);
     try {
       while (pending.length) {
         const { o, p } = pending.shift();
         const raw = await p;
         const buf = this._decryptSlice(part, o, raw);
-        launch();
+        launch(true);
         const s = Math.max(start - o, 0);
         const e = Math.min(end - o + 1, buf.length);
         if (s < e) yield buf.subarray(s, e);

@@ -108,6 +108,13 @@ class MainActivity : FragmentActivity() {
                                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             }
                         }
+                        if (loggedIn && prefs.serverUrl.contains(".ts.net", ignoreCase = true)) {
+                            val directUrl = withContext(Dispatchers.IO) { api.probeDirectHttpsUrl(prefs.serverUrl) }
+                            if (!directUrl.isNullOrBlank()) {
+                                prefs.serverUrl = directUrl
+                                notify("Switched to fast Direct HTTPS!")
+                            }
+                        }
                     }
 
                     if (!loggedIn) {

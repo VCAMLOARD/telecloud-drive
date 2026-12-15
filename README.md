@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.9)
+# TeleCloud Drive (v1.5.10)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,11 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.9 (Code Review & Hardening)
+## What's New in v1.5.10 (Windows This PC Icon + Zero-Buffer Video Playback)
+- **Windows 11 `This PC` Drive Icon & Capacity Bar (`TeleCloud-Drive.ps1`)**: Writes drive icon registry entries across all three Explorer paths (`Explorer.exe\Drives`, `HKCU DriveIcons`, and `HKLM DriveIcons` via safe UAC `-EncodedCommand`), adds `--vfs-disk-space-total-size 1T` so Windows 11 renders the `1.00 TB` blue storage bar right under `Devices and drives`, and adds a dedicated **Apply Drive Icon** button that clears stale network mappings and restarts Explorer cleanly.
+- **Playhead-Prioritized Android Buffering & Server Prefetch Tuning (`PreviewViewers.kt`, `telegram-storage.js`)**: Replaces the FIFO block pool with a `PriorityBlockingQueue` 6-lane downloader (`64 MB` temp-disk cache) so active ExoPlayer playback reads always preempt background prefetch, raises `DefaultLoadControl` pre-buffer to `7.5s` (`60s–150s` total buffer), defers speculative server chunk prefetches behind short Range reads, and auto-upgrades saved `.ts.net` URLs in `MainActivity.kt` / `ApiClient.kt` to Direct HTTPS when reachable.
+
+## Highlights from v1.5.9 (Code Review & Hardening)
 - **Brute-force protection**: password-protected share links lock for 5 min after 8 wrong passwords, and the Encryption Vault passphrase locks for 10 min after 6 wrong attempts (`shares.js`, `server.js`). Share unlock cookies are now `Secure` over HTTPS.
 - **Web console XSS fix** (`app.js`): file names, share labels, usernames and render-job text are HTML-escaped before being shown, so a maliciously named file can no longer run script in the admin console.
 - **Android app lock** (`PrefsAndDb.kt`, `ScreenLockGate.kt`): PIN is now stored with a slow salted hash (PBKDF2, 100k rounds; old PINs upgrade automatically on next unlock), with a growing lockout after repeated wrong PINs (30 s up to 15 min). `http://` server addresses are only accepted on home / Tailscale networks (`ApiClient.kt`).

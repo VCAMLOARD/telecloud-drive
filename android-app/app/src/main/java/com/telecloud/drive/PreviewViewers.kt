@@ -90,7 +90,8 @@ import okhttp3.Request
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.io.File
@@ -261,8 +262,16 @@ private class ParallelBlockPool(
 ) {
     companion object {
         const val BLOCK_SIZE = 1024L * 1024L // 1 MB per HTTP Range request
-        const val PREFETCH_BLOCKS = 48       // Bank up to 48 MB ahead on temp disk during 5G surges
+        const val PREFETCH_BLOCKS = 64       // Bank up to 64 MB ahead on temp disk during 5G surges
         const val MAX_RAM_BLOCKS = 12        // Keep active hot RAM cache tiny (~12 MB)
+    }
+
+    private class PrioritizedTask(
+        val priority: Long,
+        private val action: Runnable
+    ) : Runnable, Comparable<PrioritizedTask> {
+        override fun run() = action.run()
+        override fun compareTo(other: PrioritizedTask): Int = priority.compareTo(other.priority)
     }
 
     private val client = OkHttpClient.Builder()
@@ -273,7 +282,10 @@ private class ParallelBlockPool(
         .followRedirects(true)
         .build()
 
-    private val executor = Executors.newFixedThreadPool(8)
+    // Prioritized 6-lane pool: playback blocks always preempt background prefetch and reduce DC queue stalls
+    private val executor = ThreadPoolExecutor(
+        6, 6, 0L, TimeUnit.MILLISECONDS, PriorityBlockingQueue<Runnable>()
+    )
     private val cache = ConcurrentHashMap<Long, CompletableFuture<ByteArray>>()
     private val diskBlocks = ConcurrentHashMap<Long, Int>()
     private val diskFile = File(cacheDir, "preview_stream_${System.currentTimeMillis()}.bin")
@@ -284,7 +296,7 @@ private class ParallelBlockPool(
     var totalSize: Long = -1L
 
     fun getBlock(blockIdx: Long): ByteArray {
-        val fut = ensureBlock(blockIdx)
+        val fut = ensureBlock(blockIdx, urgent = true)
         return try {
             fut.get()
         } catch (e: Exception) {
@@ -301,7 +313,7 @@ private class ParallelBlockPool(
         for (i in 1..PREFETCH_BLOCKS) {
             val target = fromBlock + i
             if (target <= maxKnownBlock && !diskBlocks.containsKey(target)) {
-                ensureBlock(target)
+                ensureBlock(target, urgent = (i <= 4), priority = target)
             }
         }
         if (cache.size > MAX_RAM_BLOCKS) {
@@ -344,7 +356,7 @@ private class ParallelBlockPool(
         }
     }
 
-    private fun ensureBlock(blockIdx: Long): CompletableFuture<ByteArray> {
+    private fun ensureBlock(blockIdx: Long, urgent: Boolean = false, priority: Long = blockIdx): CompletableFuture<ByteArray> {
         cache[blockIdx]?.let { return it }
         readFromDisk(blockIdx)?.let { hit ->
             return CompletableFuture.completedFuture(hit)
@@ -356,7 +368,8 @@ private class ParallelBlockPool(
             fresh.completeExceptionally(IOException("Stream released"))
             return fresh
         }
-        executor.execute {
+        val rank = if (urgent) (-1_000_000L + blockIdx) else priority
+        executor.execute(PrioritizedTask(rank) {
             if (released.get()) {
                 fresh.completeExceptionally(IOException("Stream released"))
                 return@execute
@@ -412,7 +425,7 @@ private class ParallelBlockPool(
             }
             cache.remove(blockIdx, fresh)
             fresh.completeExceptionally(lastErr ?: IOException("Stream read failed"))
-        }
+        })
         return fresh
     }
 
@@ -516,7 +529,7 @@ private fun ExoStreamPlayer(streamUrl: String) {
     val blockPool = remember(streamUrl) { ParallelBlockPool(streamUrl, context.cacheDir) }
     val exoPlayer = remember(streamUrl) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(45_000, 150_000, 3_500, 5_000)
+            .setBufferDurationsMs(60_000, 150_000, 7_500, 7_500)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val parallelFactory = DataSource.Factory { ParallelRangeDataSource(blockPool) }

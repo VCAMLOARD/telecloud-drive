@@ -107,6 +107,27 @@ class ApiClient(private val prefs: AppPrefs) {
         }
     }
 
+    /** If connected over a slow Tailscale Funnel (.ts.net) URL, checks if the server offers a trusted Direct HTTPS endpoint and verifies reachability. */
+    fun probeDirectHttpsUrl(currentUrl: String): String? {
+        val clean = currentUrl.trim().trimEnd('/')
+        if (!clean.contains(".ts.net", ignoreCase = true)) return null
+        return try {
+            val req = Request.Builder().url("$clean/api/health").get().build()
+            val dhUrl = client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val o = JSONObject(resp.body?.string() ?: "{}")
+                val dh = o.optJSONObject("directHttps") ?: return null
+                if (!dh.optBoolean("enabled", false) || !dh.optBoolean("trusted", false)) return null
+                dh.optString("url", "").trim().trimEnd('/')
+            }
+            if (dhUrl.isBlank() || dhUrl.equals(clean, ignoreCase = true)) return null
+            testHealthUrl(dhUrl)
+            dhUrl
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun login(serverUrl: String, username: String, password: String): String {
         val cleanUrl = requireSafeServerUrl(serverUrl)
         val body = JSONObject()
