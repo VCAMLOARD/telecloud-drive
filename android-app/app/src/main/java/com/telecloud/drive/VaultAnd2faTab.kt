@@ -456,13 +456,34 @@ fun VaultAnd2faTab(
                 val unlocked = st?.vaultUnlocked == true
                 Text(
                     if (st?.emailOtpEnabled == true) "Status: ACTIVE (${st.emailMasked})"
-                    else "Optional: configure your Gmail/SMTP App Password to receive 6-digit recovery OTPs via email.",
+                    else "1-tap Gmail/Outlook preset below. For Gmail use a 16-char Google App Password (Account → Security → App passwords).",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (st?.emailOtpEnabled == true) Color(0xFF4ADE80) else Color(0xFF94A3B8)
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    FilterChip(selected = smtpHost == "smtp.gmail.com", onClick = {
+                        smtpHost = "smtp.gmail.com"; smtpPort = "465"
+                        if (smtpTo.isBlank() && smtpUser.isNotBlank()) smtpTo = smtpUser.trim()
+                        onNotify("Gmail SSL preset applied")
+                    }, label = { Text("Gmail (465)") })
+                    FilterChip(selected = smtpHost == "smtp-mail.outlook.com", onClick = {
+                        smtpHost = "smtp-mail.outlook.com"; smtpPort = "587"
+                        if (smtpTo.isBlank() && smtpUser.isNotBlank()) smtpTo = smtpUser.trim()
+                        onNotify("Outlook STARTTLS preset applied")
+                    }, label = { Text("Outlook (587)") })
+                    FilterChip(selected = smtpHost == "smtp.mail.yahoo.com", onClick = {
+                        smtpHost = "smtp.mail.yahoo.com"; smtpPort = "465"
+                        if (smtpTo.isBlank() && smtpUser.isNotBlank()) smtpTo = smtpUser.trim()
+                        onNotify("Yahoo SSL preset applied")
+                    }, label = { Text("Yahoo (465)") })
+                }
                 OutlinedTextField(value = smtpHost, onValueChange = { smtpHost = it }, label = { Text("SMTP Host (e.g. smtp.gmail.com)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = smtpPort, onValueChange = { smtpPort = it }, label = { Text("SMTP Port (465 SSL or 587 STARTTLS)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = smtpUser, onValueChange = { smtpUser = it }, label = { Text("SMTP Username / Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = smtpUser, onValueChange = {
+                    val prev = smtpUser
+                    smtpUser = it
+                    if (smtpTo.isBlank() || smtpTo == prev) smtpTo = it
+                }, label = { Text("SMTP Username / Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = smtpPass, onValueChange = { smtpPass = it }, label = { Text("SMTP App Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = smtpTo, onValueChange = { smtpTo = it }, label = { Text("Send Recovery OTP To Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {

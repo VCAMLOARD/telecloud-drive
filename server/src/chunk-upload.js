@@ -92,9 +92,13 @@ class ChunkUploadManager {
       envio: null,
       inCurrentPart: 0,
       received: 0,
+      pendingMap: new Map(), // offset -> { buf, resolve, reject }
+      pendingBytes: 0,
+      drainWakeers: [],
       lastActive: Date.now(),
       queue: Promise.resolve(),
       aborted: false,
+      error: null,
     };
     this.sessions.set(id, session);
     this.log(`Upload init: ${p} (${total !== null ? total + ' B' : 'stream'}${encrypt ? ', encrypted' : ''})`);
@@ -102,7 +106,8 @@ class ChunkUploadManager {
       uploadId: id,
       path: p,
       encrypt,
-      chunkSizeHint: 4 * 1024 * 1024,
+      chunkSizeHint: 6 * 1024 * 1024,
+      maxParallelChunks: 3,
     };
   }
 
@@ -133,54 +138,144 @@ class ChunkUploadManager {
     s.inCurrentPart = 0;
   }
 
+  _wakeDrainWaiters(s) {
+    while (s.drainWakeers.length) {
+      const fn = s.drainWakeers.shift();
+      fn();
+    }
+  }
+
+  async _writeContiguous(s, slice) {
+    while (slice.length > 0) {
+      if (!s.envio) this._openPart(s);
+      const take = Math.min(slice.length, PART_SIZE - s.inCurrentPart);
+      await s.envio.write(slice.subarray(0, take));
+      s.inCurrentPart += take;
+      s.received += take;
+      slice = slice.subarray(take);
+      if (s.inCurrentPart >= PART_SIZE) {
+        await this._closePart(s);
+      }
+    }
+  }
+
+  _scheduleDrain(s) {
+    const task = s.queue.then(async () => {
+      while (!s.aborted && !s.error) {
+        let matchKey = null;
+        if (s.pendingMap.has(s.received)) {
+          matchKey = s.received;
+        } else {
+          for (const [k, item] of s.pendingMap) {
+            if (k < s.received) {
+              matchKey = k;
+              break;
+            }
+          }
+        }
+        if (matchKey === null) break;
+
+        const item = s.pendingMap.get(matchKey);
+        s.pendingMap.delete(matchKey);
+        s.pendingBytes = Math.max(0, s.pendingBytes - item.buf.length);
+        this._wakeDrainWaiters(s);
+
+        try {
+          let slice = item.buf;
+          let dup = false;
+          if (matchKey < s.received) {
+            const skip = s.received - matchKey;
+            if (skip >= slice.length) {
+              dup = true;
+            } else {
+              slice = slice.subarray(skip);
+            }
+          }
+          if (!dup) {
+            await this._writeContiguous(s, slice);
+          }
+          item.resolve({ received: s.received, duplicate: dup });
+        } catch (err) {
+          s.error = err;
+          item.reject(err);
+          for (const [, rem] of s.pendingMap) rem.reject(err);
+          s.pendingMap.clear();
+          s.pendingBytes = 0;
+          this._wakeDrainWaiters(s);
+          throw err;
+        }
+      }
+    });
+    s.queue = task.catch(() => {});
+    return task;
+  }
+
   async writeBuffer(uploadId, buf, expectedOffset = null) {
     const s = this.sessions.get(uploadId);
     if (!s) throw Object.assign(new Error('Upload session not found or expired'), { status: 404 });
+    if (s.aborted) throw Object.assign(new Error('Upload was cancelled'), { status: 499 });
+    if (s.error) throw s.error;
+    s.lastActive = Date.now();
 
-    const task = s.queue.then(async () => {
+    if (expectedOffset === null || !Number.isFinite(expectedOffset)) {
+      const task = s.queue.then(async () => {
+        if (s.aborted) throw Object.assign(new Error('Upload was cancelled'), { status: 499 });
+        await this._writeContiguous(s, buf);
+        return { received: s.received, duplicate: false };
+      });
+      s.queue = task.catch((err) => { s.error = s.error || err; });
+      return task;
+    }
+
+    if (expectedOffset + buf.length <= s.received) {
+      return { received: s.received, duplicate: true };
+    }
+
+    const MAX_PENDING_BYTES = 24 * 1024 * 1024;
+    while (expectedOffset > s.received && s.pendingBytes + buf.length > MAX_PENDING_BYTES) {
       if (s.aborted) throw Object.assign(new Error('Upload was cancelled'), { status: 499 });
-      s.lastActive = Date.now();
-      let slice = buf;
-      if (expectedOffset !== null && Number.isFinite(expectedOffset) && expectedOffset !== s.received) {
-        if (expectedOffset < s.received) {
-          const skip = s.received - expectedOffset;
-          if (skip >= buf.length) {
-            // Idempotent retry of already-received chunk range
-            return { received: s.received, duplicate: true };
-          }
-          slice = buf.subarray(skip);
-        } else {
-          throw Object.assign(
-            new Error(`Chunk offset mismatch: expected ${s.received}, got ${expectedOffset}`),
-            { status: 409 },
-          );
-        }
-      }
+      if (s.error) throw s.error;
+      await new Promise((r) => s.drainWakeers.push(r));
+    }
+    if (s.aborted) throw Object.assign(new Error('Upload was cancelled'), { status: 499 });
+    if (s.error) throw s.error;
 
-      while (slice.length > 0) {
-        if (!s.envio) this._openPart(s);
-        const take = Math.min(slice.length, PART_SIZE - s.inCurrentPart);
-        await s.envio.write(slice.subarray(0, take));
-        s.inCurrentPart += take;
-        s.received += take;
-        slice = slice.subarray(take);
-        if (s.inCurrentPart >= PART_SIZE) {
-          await this._closePart(s);
-        }
+    if (expectedOffset + buf.length <= s.received) {
+      return { received: s.received, duplicate: true };
+    }
+
+    const existing = s.pendingMap.get(expectedOffset);
+    if (existing) {
+      if (existing.buf.length >= buf.length) {
+        return new Promise((resolve, reject) => {
+          const prevRes = existing.resolve;
+          const prevRej = existing.reject;
+          existing.resolve = (v) => { prevRes(v); resolve(v); };
+          existing.reject = (e) => { prevRej(e); reject(e); };
+        });
       }
-      return { received: s.received, duplicate: false };
+      s.pendingBytes -= existing.buf.length;
+      existing.resolve({ received: s.received, duplicate: true });
+    }
+
+    return new Promise((resolve, reject) => {
+      s.pendingMap.set(expectedOffset, { buf, resolve, reject });
+      s.pendingBytes += buf.length;
+      this._scheduleDrain(s);
     });
-
-    s.queue = task.catch(() => {});
-    return task;
   }
 
   async complete(uploadId) {
     const s = this.sessions.get(uploadId);
     if (!s) throw Object.assign(new Error('Upload session not found or expired'), { status: 404 });
 
+    this._scheduleDrain(s);
     const task = s.queue.then(async () => {
       if (s.aborted) throw Object.assign(new Error('Upload was cancelled'), { status: 499 });
+      if (s.error) throw s.error;
+      if (s.pendingMap.size > 0) {
+        throw Object.assign(new Error('Upload has missing chunk gaps before completion'), { status: 409 });
+      }
       if (s.envio && s.inCurrentPart > 0) {
         await this._closePart(s);
       }
@@ -218,6 +313,11 @@ class ChunkUploadManager {
     if (!s) return;
     s.aborted = true;
     this.sessions.delete(uploadId);
+    const abortErr = Object.assign(new Error('Upload was cancelled'), { status: 499 });
+    for (const [, item] of s.pendingMap) item.reject(abortErr);
+    s.pendingMap.clear();
+    s.pendingBytes = 0;
+    this._wakeDrainWaiters(s);
     this.log(`Upload aborted: ${s.path} (${s.received} B received)`);
     if (s.envio) s.envio.cancel();
     if (s.parts.length) {

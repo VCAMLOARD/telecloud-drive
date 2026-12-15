@@ -10,6 +10,8 @@ const { ChunkUploadManager } = require('./chunk-upload');
 const { WebDavHandler } = require('./webdav-handler');
 const { VaultRecoveryManager } = require('./vault-recovery');
 const { ShareManager } = require('./shares');
+const { ThumbStore } = require('./thumbs');
+const { PeopleAiStore } = require('./people-ai');
 
 const USERNAME_RE = /^[a-z0-9][a-z0-9_-]{1,23}$/;
 
@@ -75,6 +77,15 @@ class UserWorkspace {
       index: this.index,
       storage: this.storage,
       log: this.log,
+    });
+
+    this.thumbs = new ThumbStore({ dataDir });
+    this.peopleAi = new PeopleAiStore({
+      dataDir,
+      index: this.index,
+      storage: this.storage,
+      thumbs: this.thumbs,
+      log: (...args) => this.log(`[${this.username}]`, ...args),
     });
   }
 

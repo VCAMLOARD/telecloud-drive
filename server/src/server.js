@@ -75,17 +75,30 @@ function readBinaryBody(req, maxBytes = 64 * 1024 * 1024) {
   });
 }
 
-function formatEntry(node) {
-  return {
+function formatEntry(node, ws = null, origin = '') {
+  const isFile = node.type === 'file';
+  const encrypted = Boolean(node.encrypted || (node.parts || []).some((pt) => pt.cx));
+  const hasThumb = Boolean(isFile && ws && ws.thumbs && ws.thumbs.has(node.path));
+  const base = {
     path: node.path,
     name: node.path === '/' ? '/' : baseOf(node.path),
     type: node.type,
     size: node.size || 0,
-    mime: node.type === 'file' ? getMime(node.path, node.mime) : 'inode/directory',
-    encrypted: Boolean(node.encrypted || (node.parts || []).some((pt) => pt.cx)),
+    mime: isFile ? getMime(node.path, node.mime) : 'inode/directory',
+    encrypted,
     mtime: node.mtime || 0,
     ctime: node.ctime || 0,
+    hasThumb,
   };
+  if (isFile && ws && hasThumb && origin) {
+    const st = ws.auth.signStreamToken(node.path);
+    base.thumbUrl = `${origin}/api/fs/thumb?path=${encodeURIComponent(node.path)}&st=${encodeURIComponent(st)}&u=${encodeURIComponent(ws.username)}`;
+  }
+  if (isFile && ws && ws.peopleAi) {
+    const ppl = ws.peopleAi.getFilePeople(node.path);
+    if (ppl.length) base.people = ppl;
+  }
+  return base;
 }
 
 function serveStaticFile(req, res, pathname) {
@@ -135,7 +148,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.2.0',
+      version: '1.3.0',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -175,8 +188,14 @@ async function handleApi(req, res, u) {
   }
 
   // Authenticated routes (Bearer token, Basic auth, or signed ?st=/?token= with optional ?u=<user>)
-  const streamTarget = u.searchParams.get('path') ? norm(u.searchParams.get('path')) : null;
-  const allowSigned = ['/api/stream', '/api/download', '/api/preview', '/api/export/download'].includes(pathname);
+  const avatarMatch = /^\/api\/ai\/people\/([^/]+)\/avatar$/.exec(pathname);
+  const streamTarget = avatarMatch
+    ? `ai-avatar:${decodeURIComponent(avatarMatch[1])}`
+    : (u.searchParams.get('path') ? norm(u.searchParams.get('path')) : null);
+  const allowSigned = (
+    ['/api/stream', '/api/download', '/api/preview', '/api/export/download'].includes(pathname) ||
+    (req.method === 'GET' && (pathname === '/api/fs/thumb' || Boolean(avatarMatch)))
+  );
   const authRes = manager.authenticateApiRequest(
     req,
     u,
@@ -189,7 +208,7 @@ async function handleApi(req, res, u) {
 
   const ws = authRes.ws;
   await ws.ensureBooted();
-  const { auth, cfg, index, storage, uploads, vaultRecovery, shares } = ws;
+  const { auth, cfg, index, storage, uploads, vaultRecovery, shares, thumbs, peopleAi } = ws;
 
   if (req.method === 'GET' && pathname === '/api/status') {
     return sendJson(res, 200, {
@@ -214,6 +233,7 @@ async function handleApi(req, res, u) {
       stats: index.stats(),
       activeUploads: uploads.sessions.size,
       webdavUrl: `${originOf(req)}${MOUNT_PREFIX}/`,
+      ai: peopleAi.getStatus(),
     });
   }
 
@@ -465,7 +485,8 @@ async function handleApi(req, res, u) {
     if (!node || node.type !== 'dir') {
       return sendJson(res, 404, { error: 'Folder not found' });
     }
-    const entries = index.list(dirPath).map(formatEntry);
+    const orig = originOf(req);
+    const entries = index.list(dirPath).map((n) => formatEntry(n, ws, orig));
     return sendJson(res, 200, {
       path: node.path,
       entries,
@@ -476,8 +497,122 @@ async function handleApi(req, res, u) {
   if (req.method === 'GET' && pathname === '/api/fs/search') {
     const q = u.searchParams.get('q') || '';
     const root = norm(u.searchParams.get('path') || '/');
-    const entries = index.search(q, root).map(formatEntry);
+    const orig = originOf(req);
+    const entries = index.search(q, root).map((n) => formatEntry(n, ws, orig));
     return sendJson(res, 200, { query: q, entries });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/fs/thumb') {
+    const p = norm(u.searchParams.get('path') || '/');
+    const node = index.get(p);
+    if (!node || node.type !== 'file') return sendJson(res, 404, { error: 'File not found' });
+    const resThumb = thumbs.get(p, {
+      encrypted: Boolean(node.encrypted || (node.parts || []).some((pt) => pt.cx)),
+      masterKey: storage.masterKey,
+    });
+    if (!resThumb) return sendJson(res, 404, { error: 'No thumbnail cached' });
+    res.writeHead(200, {
+      'Content-Type': resThumb.mime,
+      'Content-Length': resThumb.buf.length,
+      'Cache-Control': 'private, max-age=86400',
+    });
+    return res.end(resThumb.buf);
+  }
+
+  if (req.method === 'POST' && pathname === '/api/fs/thumb') {
+    const p = norm(u.searchParams.get('path') || '/');
+    const node = index.get(p);
+    if (!node || node.type !== 'file') return sendJson(res, 404, { error: 'File not found' });
+    const buf = await readBinaryBody(req, 512 * 1024);
+    const encrypted = Boolean(node.encrypted || (node.parts || []).some((pt) => pt.cx));
+    const saved = thumbs.put(p, buf, { encrypted, masterKey: storage.masterKey });
+    return sendJson(res, 200, saved);
+  }
+
+  // ---------- Gemini AI People / Face Tagging ----------
+  if (req.method === 'GET' && pathname === '/api/ai/status') {
+    return sendJson(res, 200, peopleAi.getStatus());
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/config') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, peopleAi.setConfig({ apiKey: body.apiKey, model: body.model }));
+  }
+
+  if (req.method === 'GET' && pathname === '/api/ai/people') {
+    const orig = originOf(req);
+    const people = peopleAi.listPeople({
+      origin: orig,
+      username: ws.username,
+      signToken: (target) => auth.signStreamToken(target),
+    });
+    const personId = u.searchParams.get('personId');
+    let files = null;
+    if (personId) {
+      const match = people.find((x) => x.id === personId);
+      files = (match?.files || [])
+        .map((fp) => index.get(fp))
+        .filter(Boolean)
+        .map((n) => formatEntry(n, ws, orig));
+    }
+    return sendJson(res, 200, { people, files });
+  }
+
+  if (req.method === 'GET' && avatarMatch) {
+    const pid = decodeURIComponent(avatarMatch[1]);
+    const av = peopleAi.getAvatar(pid);
+    if (!av) return sendJson(res, 404, { error: 'Avatar not found' });
+    res.writeHead(200, {
+      'Content-Type': av.mime,
+      'Content-Length': av.buf.length,
+      'Cache-Control': 'private, max-age=3600',
+    });
+    return res.end(av.buf);
+  }
+
+  if (req.method === 'POST' && avatarMatch) {
+    const pid = decodeURIComponent(avatarMatch[1]);
+    const buf = await readBinaryBody(req, 300 * 1024);
+    return sendJson(res, 200, peopleAi.setAvatar(pid, buf));
+  }
+
+  const renameMatch = /^\/api\/ai\/people\/([^/]+)\/rename$/.exec(pathname);
+  if (req.method === 'POST' && renameMatch) {
+    const body = await readJsonBody(req);
+    const updated = peopleAi.renamePerson(decodeURIComponent(renameMatch[1]), body.name);
+    return sendJson(res, 200, { ok: true, person: updated });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/people/merge') {
+    const body = await readJsonBody(req);
+    const merged = peopleAi.mergePeople(body.sourceId, body.targetId);
+    return sendJson(res, 200, { ok: true, person: merged });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/ai/file/people') {
+    const p = norm(u.searchParams.get('path') || '/');
+    return sendJson(res, 200, { path: p, people: peopleAi.getFilePeople(p) });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/file/tag') {
+    const body = await readJsonBody(req);
+    const ppl = peopleAi.tagFile(body.path, { personId: body.personId, newName: body.newName });
+    return sendJson(res, 200, { ok: true, people: ppl });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/file/untag') {
+    const body = await readJsonBody(req);
+    const ppl = peopleAi.untagFile(body.path, body.personId);
+    return sendJson(res, 200, { ok: true, people: ppl });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/scan') {
+    const body = await readJsonBody(req);
+    if (body.path) {
+      const ppl = await peopleAi.scanFile(body.path);
+      return sendJson(res, 200, { ok: true, people: ppl, status: peopleAi.getStatus() });
+    }
+    return sendJson(res, 202, peopleAi.startBatchScan({ paths: body.paths, force: Boolean(body.force) }));
   }
 
   if (req.method === 'POST' && pathname === '/api/fs/mkdir') {
@@ -492,14 +627,16 @@ async function handleApi(req, res, u) {
     const body = await readJsonBody(req);
     const removed = index.move(body.from, body.to, body.overwrite !== false);
     if (removed.length) uploads._cleanupOrphans(removed);
-    return sendJson(res, 200, { ok: true, entry: formatEntry(index.get(norm(body.to))) });
+    thumbs.move(body.from, body.to);
+    peopleAi.onFileMoved(body.from, body.to);
+    return sendJson(res, 200, { ok: true, entry: formatEntry(index.get(norm(body.to)), ws, originOf(req)) });
   }
 
   if (req.method === 'POST' && pathname === '/api/fs/copy') {
     const body = await readJsonBody(req);
     const removed = index.copy(body.from, body.to, body.overwrite !== false);
     if (removed.length) uploads._cleanupOrphans(removed);
-    return sendJson(res, 200, { ok: true, entry: formatEntry(index.get(norm(body.to))) });
+    return sendJson(res, 200, { ok: true, entry: formatEntry(index.get(norm(body.to)), ws, originOf(req)) });
   }
 
   const deleteOrphanPartsImmediate = async (removedParts) => {
@@ -524,6 +661,8 @@ async function handleApi(req, res, u) {
       return sendJson(res, 403, { error: 'Root / or /Encrypted vault folder cannot be deleted directly.' });
     }
     const removed = index.remove(p);
+    thumbs.remove(p);
+    peopleAi.onFileDeleted(p);
     await deleteOrphanPartsImmediate(removed);
     return sendJson(res, 200, { ok: true, deletedParts: removed.length });
   }
@@ -537,6 +676,8 @@ async function handleApi(req, res, u) {
       if (p === '/' || keyOf(p) === '/encrypted') continue;
       try {
         allRemoved.push(...index.remove(p));
+        thumbs.remove(p);
+        peopleAi.onFileDeleted(p);
       } catch {}
     }
     await deleteOrphanPartsImmediate(allRemoved);
@@ -816,7 +957,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.2.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.3.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 }
 

@@ -205,7 +205,7 @@ async function servePreview(req, res, { node, storage, streamUrl, allowDownload 
   if (['.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.3gp'].includes(ext)) {
     const html = wrapReaderHtml(
       name,
-      `<video controls autoplay playsinline${roAttr} style="width:100%;max-height:80vh;border-radius:12px;background:#000" src="${escapeHtml(streamUrl)}"></video>`,
+      `<video controls autoplay playsinline preload="auto"${roAttr} style="width:100%;max-height:80vh;border-radius:12px;background:#000" src="${escapeHtml(streamUrl)}"></video>`,
     );
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);

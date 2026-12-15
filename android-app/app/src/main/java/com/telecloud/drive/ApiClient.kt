@@ -1,6 +1,7 @@
 package com.telecloud.drive
 
 import okhttp3.Call
+import okhttp3.Dispatcher
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -18,6 +19,7 @@ import java.util.concurrent.TimeUnit
 class ApiClient(private val prefs: AppPrefs) {
 
     private val client = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply { maxRequests = 16; maxRequestsPerHost = 10 })
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(300, TimeUnit.SECONDS)
         .writeTimeout(300, TimeUnit.SECONDS)
@@ -134,6 +136,17 @@ class ApiClient(private val prefs: AppPrefs) {
     private fun parseEntries(arr: JSONArray): List<DriveEntry> =
         (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
+            val pplArr = o.optJSONArray("people")
+            val ppl = if (pplArr != null) {
+                (0 until pplArr.length()).mapNotNull { j ->
+                    val po = pplArr.optJSONObject(j) ?: return@mapNotNull null
+                    PersonTag(
+                        id = po.optString("id"),
+                        name = po.optString("name"),
+                        unnamed = po.optBoolean("unnamed", false)
+                    )
+                }
+            } else emptyList()
             DriveEntry(
                 path = o.getString("path"),
                 name = o.getString("name"),
@@ -141,7 +154,10 @@ class ApiClient(private val prefs: AppPrefs) {
                 size = o.optLong("size", 0L),
                 mime = o.optString("mime", "application/octet-stream"),
                 encrypted = o.optBoolean("encrypted", false),
-                mtime = o.optLong("mtime", 0L)
+                mtime = o.optLong("mtime", 0L),
+                hasThumb = o.optBoolean("hasThumb", false),
+                thumbUrl = o.optString("thumbUrl", ""),
+                people = ppl
             )
         }
 
@@ -202,16 +218,24 @@ class ApiClient(private val prefs: AppPrefs) {
         )
     }
 
-    // ---------- Resumable 4 MB Chunked Upload API ----------
-    fun initUpload(targetPath: String, size: Long?, mtime: Long, mime: String?, encrypt: Boolean? = null): String {
+    // ---------- Resumable Multi-Lane Chunked Upload API ----------
+    fun initUploadDetails(targetPath: String, size: Long?, mtime: Long, mime: String?, encrypt: Boolean? = null): UploadInitInfo {
         val initPayload = JSONObject()
             .put("path", targetPath)
             .put("mtime", mtime)
         if (size != null && size >= 0L) initPayload.put("size", size)
         if (!mime.isNullOrBlank()) initPayload.put("mime", mime)
         if (encrypt != null) initPayload.put("encrypt", encrypt)
-        return authPost("/api/upload/init", initPayload).getString("uploadId")
+        val res = authPost("/api/upload/init", initPayload)
+        return UploadInitInfo(
+            uploadId = res.getString("uploadId"),
+            chunkSizeHint = res.optInt("chunkSizeHint", 6 * 1024 * 1024).coerceIn(2 * 1024 * 1024, 16 * 1024 * 1024),
+            maxParallelChunks = res.optInt("maxParallelChunks", 3).coerceIn(1, 4)
+        )
     }
+
+    fun initUpload(targetPath: String, size: Long?, mtime: Long, mime: String?, encrypt: Boolean? = null): String =
+        initUploadDetails(targetPath, size, mtime, mime, encrypt).uploadId
 
     fun getUploadStatus(uploadId: String): Long {
         val res = authGet("/api/upload/$uploadId/status")
@@ -539,4 +563,91 @@ class ApiClient(private val prefs: AppPrefs) {
 
     fun startTgQr(): JSONObject = authPost("/api/tg/qr-start", JSONObject())
     fun pollTgQr(): JSONObject = authGet("/api/tg/qr-poll")
+
+    // ---------- Thumbnails & Gemini People AI ----------
+    fun uploadThumb(targetPath: String, jpegBytes: ByteArray) {
+        val body = jpegBytes.toRequestBody("image/jpeg".toMediaType())
+        val req = Request.Builder()
+            .url("${baseUrl()}/api/fs/thumb?path=${enc(targetPath)}")
+            .header("Authorization", "Bearer ${prefs.authToken}")
+            .post(body)
+            .build()
+        execJson(req)
+    }
+
+    fun fetchBinaryUrl(url: String): ByteArray? {
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${prefs.authToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            return resp.body?.bytes()
+        }
+    }
+
+    fun getAiStatus(): AiStatus = parseAiStatus(authGet("/api/ai/status"))
+
+    fun setAiConfig(apiKey: String?, model: String): AiStatus {
+        val payload = JSONObject().put("model", model)
+        if (!apiKey.isNullOrBlank()) payload.put("apiKey", apiKey.trim())
+        return parseAiStatus(authPost("/api/ai/config", payload))
+    }
+
+    fun startAiScan(force: Boolean = false): AiStatus =
+        parseAiStatus(authPost("/api/ai/scan", JSONObject().put("force", force)))
+
+    private fun parseAiStatus(o: JSONObject): AiStatus {
+        val sp = o.optJSONObject("scanProgress")
+        return AiStatus(
+            hasKey = o.optBoolean("hasKey", false),
+            keyMasked = o.optString("keyMasked", ""),
+            model = o.optString("model", "gemini-3.8-flash"),
+            personCount = o.optInt("personCount", 0),
+            taggedFilesCount = o.optInt("taggedFilesCount", 0),
+            scanning = sp?.optBoolean("running", false) ?: false,
+            scanDone = sp?.optInt("done", 0) ?: 0,
+            scanTotal = sp?.optInt("total", 0) ?: 0,
+            scanCurrent = sp?.optString("currentPath", "") ?: "",
+            scanLastError = sp?.optString("lastError", "") ?: ""
+        )
+    }
+
+    fun getPeople(personId: String? = null): Pair<List<PersonSummary>, List<DriveEntry>> {
+        val q = if (!personId.isNullOrBlank()) "?personId=${enc(personId)}" else ""
+        val o = authGet("/api/ai/people$q")
+        val arr = o.optJSONArray("people") ?: JSONArray()
+        val ppl = (0 until arr.length()).map { i ->
+            val p = arr.getJSONObject(i)
+            val fa = p.optJSONArray("files")
+            val files = if (fa != null) (0 until fa.length()).map { fa.getString(it) } else emptyList()
+            PersonSummary(
+                id = p.getString("id"),
+                name = p.getString("name"),
+                unnamed = p.optBoolean("unnamed", false),
+                count = p.optInt("count", 0),
+                avatarUrl = p.optString("avatarUrl", ""),
+                files = files
+            )
+        }
+        val filesArr = o.optJSONArray("files")
+        val entries = if (filesArr != null) parseEntries(filesArr) else emptyList()
+        return ppl to entries
+    }
+
+    fun renamePerson(personId: String, name: String) {
+        authPost("/api/ai/people/${enc(personId)}/rename", JSONObject().put("name", name.trim()))
+    }
+
+    fun mergePeople(sourceId: String, targetId: String) {
+        authPost("/api/ai/people/merge", JSONObject().put("sourceId", sourceId).put("targetId", targetId))
+    }
+
+    fun tagFilePerson(path: String, newName: String? = null, personId: String? = null) {
+        val payload = JSONObject().put("path", path)
+        if (!newName.isNullOrBlank()) payload.put("newName", newName.trim())
+        if (!personId.isNullOrBlank()) payload.put("personId", personId)
+        authPost("/api/ai/file/tag", payload)
+    }
 }

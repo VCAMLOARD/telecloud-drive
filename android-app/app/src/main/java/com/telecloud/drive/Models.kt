@@ -4,6 +4,40 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
+data class PersonTag(
+    val id: String,
+    val name: String,
+    val unnamed: Boolean = false
+)
+
+data class PersonSummary(
+    val id: String,
+    val name: String,
+    val unnamed: Boolean = false,
+    val count: Int = 0,
+    val avatarUrl: String = "",
+    val files: List<String> = emptyList()
+)
+
+data class AiStatus(
+    val hasKey: Boolean = false,
+    val keyMasked: String = "",
+    val model: String = "gemini-3.8-flash",
+    val personCount: Int = 0,
+    val taggedFilesCount: Int = 0,
+    val scanning: Boolean = false,
+    val scanDone: Int = 0,
+    val scanTotal: Int = 0,
+    val scanCurrent: String = "",
+    val scanLastError: String = ""
+)
+
+data class UploadInitInfo(
+    val uploadId: String,
+    val chunkSizeHint: Int = 6 * 1024 * 1024,
+    val maxParallelChunks: Int = 3
+)
+
 data class DriveEntry(
     val path: String,
     val name: String,
@@ -11,7 +45,10 @@ data class DriveEntry(
     val size: Long,
     val mime: String,
     val encrypted: Boolean,
-    val mtime: Long
+    val mtime: Long,
+    val hasThumb: Boolean = false,
+    val thumbUrl: String = "",
+    val people: List<PersonTag> = emptyList()
 ) {
     val isDir: Boolean get() = type == "dir"
     val ext: String get() = name.substringAfterLast('.', "").lowercase(Locale.US)

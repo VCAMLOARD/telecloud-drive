@@ -3,6 +3,9 @@ package com.telecloud.drive
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -14,16 +17,23 @@ import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.Call
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class TransferSnapshot(
     val active: Boolean = false,
@@ -77,6 +87,7 @@ object TransferManager {
     @Volatile private var haltedFlag = false
     @Volatile private var forceMobileOverride = false
     @Volatile private var currentCall: Call? = null
+    private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
     @Volatile private var currentUploadId: String? = null
     @Volatile private var activeApiClient: ApiClient? = null
 
@@ -324,6 +335,7 @@ object TransferManager {
         pausedFlag = true
         _state.value = _state.value.copy(paused = true, statusNote = "Paused by user", upSpeedBps = 0L, downSpeedBps = 0L)
         try { currentCall?.cancel() } catch (_: Exception) {}
+        activeCalls.forEach { try { it.cancel() } catch (_: Exception) {} }
     }
 
     fun resumeAll() {
@@ -340,6 +352,7 @@ object TransferManager {
             downloadQueue.clear()
         }
         try { currentCall?.cancel() } catch (_: Exception) {}
+        activeCalls.forEach { try { it.cancel() } catch (_: Exception) {} }
         val upId = currentUploadId
         val api = activeApiClient
         if (upId != null && api != null) {
@@ -502,6 +515,59 @@ object TransferManager {
         return stream
     }
 
+    private fun scaleBitmapToJpeg(src: Bitmap?, maxDim: Int = 320): ByteArray? {
+        if (src == null) return null
+        return try {
+            val w = src.width.coerceAtLeast(1)
+            val h = src.height.coerceAtLeast(1)
+            val scale = minOf(1f, maxDim.toFloat() / maxOf(w, h).toFloat())
+            val tw = (w * scale).toInt().coerceAtLeast(1)
+            val th = (h * scale).toInt().coerceAtLeast(1)
+            val scaled = if (tw != w || th != h) Bitmap.createScaledBitmap(src, tw, th, true) else src
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+            if (scaled !== src) scaled.recycle()
+            baos.toByteArray()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun generateLocalThumbJpeg(context: Context, uri: Uri, fileName: String): ByteArray? {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext in SyncRule.IMAGE_EXTS) {
+            return try {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                var sample = 1
+                while (opts.outWidth / sample > 640 || opts.outHeight / sample > 640) sample *= 2
+                val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decOpts) }
+                val out = scaleBitmapToJpeg(bmp)
+                bmp?.recycle()
+                out
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (ext in SyncRule.VIDEO_EXTS) {
+            val retriever = MediaMetadataRetriever()
+            return try {
+                retriever.setDataSource(context, uri)
+                val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L)
+                val out = scaleBitmapToJpeg(frame)
+                frame?.recycle()
+                out
+            } catch (_: Exception) {
+                null
+            } finally {
+                try { retriever.release() } catch (_: Exception) {}
+            }
+        }
+        return null
+    }
+
     private suspend fun executeResumableUpload(
         context: Context,
         prefs: AppPrefs,
@@ -521,102 +587,140 @@ object TransferManager {
         if (haltedFlag) return
 
         val knownSize = if (job.size >= 0L) job.size else null
-        val uploadId = api.initUpload(job.targetPath, knownSize, job.mtime, job.mime, job.encrypt)
+        val initInfo = api.initUploadDetails(job.targetPath, knownSize, job.mtime, job.mime, job.encrypt)
+        val uploadId = initInfo.uploadId
         currentUploadId = uploadId
+        val chunkSize = initInfo.chunkSizeHint
+        val parallelLanes = if (isUnmeteredNetwork(context)) initInfo.maxParallelChunks.coerceIn(2, 3) else 2
+
         var stream: InputStream? = null
-        try {
-            val chunkSize = 4 * 1024 * 1024
-            val buffer = ByteArray(chunkSize)
-            var offset = 0L
-            var retries = 0
+        val streamMutex = Any()
+        var nextReadOffset = 0L
+        var streamEof = false
+        val completedBytes = AtomicLong(0L)
+        val laneInFlight = ConcurrentHashMap<Int, Int>()
+        val lastSpeedMs = AtomicLong(System.currentTimeMillis())
+        val lastSpeedBytes = AtomicLong(0L)
+        @Volatile var currentSpeedBps = 0L
 
-            while (!haltedFlag && (knownSize == null || offset < knownSize)) {
-                while (pausedFlag && !haltedFlag) {
-                    _state.value = _state.value.copy(paused = true, statusNote = "Paused", upSpeedBps = 0L)
-                    delay(250)
-                }
-                if (haltedFlag) break
+        fun refreshProgress() {
+            var inflightSum = 0L
+            for (v in laneInFlight.values) inflightSum += v
+            val curDone = (completedBytes.get() + inflightSum).let {
+                if (knownSize != null) it.coerceAtMost(knownSize) else it
+            }
+            val now = System.currentTimeMillis()
+            val prevMs = lastSpeedMs.get()
+            val dt = now - prevMs
+            if (dt >= 400L && lastSpeedMs.compareAndSet(prevMs, now)) {
+                val prevB = lastSpeedBytes.getAndSet(curDone)
+                val dBytes = (curDone - prevB).coerceAtLeast(0L)
+                currentSpeedBps = (dBytes * 1000L) / dt
+            }
+            _state.value = _state.value.copy(
+                doneBytes = curDone,
+                totalBytes = knownSize ?: curDone,
+                upSpeedBps = currentSpeedBps,
+                statusNote = if (job.urgent) "⚡ Urgent (${parallelLanes}x parallel)" else "Uploading (${parallelLanes}x parallel)..."
+            )
+        }
 
-                while (!haltedFlag && !pausedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
-                    _state.value = _state.value.copy(
-                        waitingForWifi = true,
-                        statusNote = "Waiting for Wi-Fi — tap 'Use Mobile Data' to upload now",
-                        upSpeedBps = 0L
-                    )
-                    delay(1500)
-                }
-                _state.value = _state.value.copy(waitingForWifi = false)
-                if (haltedFlag || pausedFlag) continue
-
+        fun readNextChunk(): Pair<Long, ByteArray>? {
+            synchronized(streamMutex) {
+                if (streamEof || haltedFlag) return null
                 if (stream == null) {
-                    stream = openStreamAtOffset(context, job.uri, offset)
+                    stream = openStreamAtOffset(context, job.uri, nextReadOffset)
                 }
-
+                val tmp = ByteArray(chunkSize)
                 var filled = 0
                 while (filled < chunkSize) {
-                    val r = stream.read(buffer, filled, chunkSize - filled)
-                    if (r <= 0) break
+                    val r = stream!!.read(tmp, filled, chunkSize - filled)
+                    if (r <= 0) {
+                        streamEof = true
+                        break
+                    }
                     filled += r
                 }
-                if (filled <= 0) break
+                if (filled <= 0) return null
+                val off = nextReadOffset
+                nextReadOffset += filled
+                val data = if (filled == tmp.size) tmp else tmp.copyOf(filled)
+                return off to data
+            }
+        }
 
-                var lastSampleMs = System.currentTimeMillis()
-                var lastSampleWritten = 0
-                var currentSpeed = _state.value.upSpeedBps
-                val chunkStartOffset = offset
-                try {
-                    api.putUploadChunk(
-                        uploadId = uploadId,
-                        offset = offset,
-                        data = buffer,
-                        length = filled,
-                        onCallCreated = { currentCall = it },
-                        onSliceProgress = { writtenInChunk ->
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastSampleMs
-                            if (dt >= 350L) {
-                                val dBytes = (writtenInChunk - lastSampleWritten).coerceAtLeast(0)
-                                currentSpeed = (dBytes * 1000L) / dt
-                                lastSampleMs = now
-                                lastSampleWritten = writtenInChunk
+        try {
+            val laneCount = if (knownSize != null && knownSize <= chunkSize) 1 else parallelLanes
+            coroutineScope {
+                val workers = (0 until laneCount).map { laneId ->
+                    async(Dispatchers.IO) {
+                        while (!haltedFlag) {
+                            while (pausedFlag && !haltedFlag) {
+                                _state.value = _state.value.copy(paused = true, statusNote = "Paused", upSpeedBps = 0L)
+                                delay(250)
                             }
-                            val curDone = chunkStartOffset + writtenInChunk
-                            _state.value = _state.value.copy(
-                                doneBytes = curDone,
-                                totalBytes = if (knownSize != null) knownSize else curDone,
-                                upSpeedBps = currentSpeed,
-                                statusNote = if (job.urgent) "Urgent transfer active" else "Uploading..."
-                            )
-                        }
-                    )
-                    currentCall = null
-                    offset += filled
-                    retries = 0
-                    _state.value = _state.value.copy(
-                        doneBytes = offset,
-                        totalBytes = if (knownSize != null) knownSize else offset
-                    )
-                } catch (e: Exception) {
-                    currentCall = null
-                    if (haltedFlag) break
-                    try { stream.close() } catch (_: Exception) {}
-                    stream = null
+                            if (haltedFlag) break
 
-                    if (pausedFlag) {
-                        while (pausedFlag && !haltedFlag) delay(250)
-                        if (haltedFlag) break
-                    } else {
-                        retries++
-                        if (retries > 6) throw e
-                        _state.value = _state.value.copy(
-                            statusNote = "Network interrupted — resuming ($retries/6)...",
-                            upSpeedBps = 0L
-                        )
-                        delay(1500L * retries)
+                            while (!haltedFlag && !pausedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
+                                _state.value = _state.value.copy(
+                                    waitingForWifi = true,
+                                    statusNote = "Waiting for Wi-Fi — tap 'Use Mobile Data' to upload now",
+                                    upSpeedBps = 0L
+                                )
+                                delay(1500)
+                            }
+                            _state.value = _state.value.copy(waitingForWifi = false)
+                            if (haltedFlag || pausedFlag) continue
+
+                            val nextChunk = readNextChunk() ?: break
+                            val (chunkOffset, data) = nextChunk
+                            var retries = 0
+                            while (!haltedFlag) {
+                                while (pausedFlag && !haltedFlag) delay(250)
+                                if (haltedFlag) break
+                                var myCall: Call? = null
+                                try {
+                                    laneInFlight[laneId] = 0
+                                    api.putUploadChunk(
+                                        uploadId = uploadId,
+                                        offset = chunkOffset,
+                                        data = data,
+                                        length = data.size,
+                                        onCallCreated = {
+                                            myCall = it
+                                            activeCalls.add(it)
+                                        },
+                                        onSliceProgress = { written ->
+                                            laneInFlight[laneId] = written
+                                            refreshProgress()
+                                        }
+                                    )
+                                    myCall?.let { activeCalls.remove(it) }
+                                    laneInFlight.remove(laneId)
+                                    completedBytes.addAndGet(data.size.toLong())
+                                    refreshProgress()
+                                    break
+                                } catch (e: Exception) {
+                                    myCall?.let { activeCalls.remove(it) }
+                                    laneInFlight.remove(laneId)
+                                    if (haltedFlag) break
+                                    if (pausedFlag) {
+                                        while (pausedFlag && !haltedFlag) delay(250)
+                                        continue
+                                    }
+                                    retries++
+                                    if (retries > 6) throw e
+                                    _state.value = _state.value.copy(
+                                        statusNote = "Retrying chunk ($retries/6)...",
+                                        upSpeedBps = 0L
+                                    )
+                                    delay(1200L * retries)
+                                }
+                            }
+                        }
                     }
-                    val serverReceived = try { api.getUploadStatus(uploadId) } catch (_: Exception) { offset }
-                    offset = if (knownSize != null) serverReceived.coerceIn(0L, knownSize) else serverReceived.coerceAtLeast(0L)
                 }
+                workers.awaitAll()
             }
 
             if (haltedFlag) {
@@ -625,8 +729,12 @@ object TransferManager {
             }
 
             api.completeUpload(uploadId)
+            val thumbBytes = generateLocalThumbJpeg(context, job.uri, job.name)
+            if (thumbBytes != null) {
+                try { api.uploadThumb(job.targetPath, thumbBytes) } catch (_: Exception) {}
+            }
             if (job.ruleId != null && job.relPath != null) {
-                db.markSynced(job.ruleId, job.relPath, knownSize ?: offset, job.mtime)
+                db.markSynced(job.ruleId, job.relPath, knownSize ?: completedBytes.get(), job.mtime)
             }
         } catch (e: Exception) {
             api.abortUpload(uploadId)
@@ -634,6 +742,7 @@ object TransferManager {
         } finally {
             currentUploadId = null
             currentCall = null
+            activeCalls.clear()
             try { stream?.close() } catch (_: Exception) {}
         }
     }

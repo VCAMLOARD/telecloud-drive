@@ -15,10 +15,12 @@ const INDEX_FILE_NAME = 'telecloud-indice.json';
 const LEGACY_INDEX_FILE_NAME = 'teledisco-indice.json';
 
 const CHUNK = 1024 * 1024; // 1 MiB download block (max for upload.GetFile)
-const PARALLEL_DL = 3; // Low RAM footprint for 1 GB VM
+const PARALLEL_DL = 5; // 5 concurrent 1 MiB streams for smooth HD/4K video playback
+const CHUNK_LRU_MAX = 20; // Sliding 20 MiB read-ahead cache (fits safely inside 220M MemoryMax)
+const PREFETCH_AHEAD = 3; // Prefetch next 3 MiB ahead of active video range
 const UP_PARTE = 512 * 1024; // 512 KiB upload slice (Telegram max)
 const UP_GRANDE = 10 * 1024 * 1024;
-const UP_PARALELO = 4;
+const UP_PARALELO = 8; // 8 concurrent 512 KiB upload slices (4 MiB in flight)
 
 class TelegramStorage {
   constructor({ apiId, apiHash, session, log }) {
@@ -29,7 +31,8 @@ class TelegramStorage {
     this.peer = null;
     this.masterKey = null; // Buffer(32) when encryption vault is unlocked
     this._msgCache = new Map(); // msgKey -> { msg, at }
-    this._chunkLru = new Map(); // `${msgKey}@${offset}` -> Buffer (capped to 8 entries = <= 8 MB)
+    this._chunkLru = new Map(); // `${msgKey}@${offset}` -> Buffer (sliding <= 20 MiB LRU)
+    this._chunkInflight = new Map(); // lruKey -> Promise<Buffer> (dedup concurrent + prefetch)
     this._login = null;
     this._qrState = { status: 'idle' };
     this._qrCancel = null;
@@ -653,6 +656,9 @@ class TelegramStorage {
   async _getChunk(part, offset, state) {
     const ref = typeof part === 'object' ? part.chat : null;
     const msgId = typeof part === 'object' ? part.msgId : part;
+    const partSize = typeof part === 'object' && Number.isFinite(part.size) ? part.size : null;
+    if (partSize !== null && offset >= partSize) return Buffer.alloc(0);
+
     const lruKey = `${ref ? `${ref.type}${ref.id || ''}` : 'tdc'}:${msgId}@${offset}`;
     if (this._chunkLru.has(lruKey)) {
       const hit = this._chunkLru.get(lruKey);
@@ -661,49 +667,75 @@ class TelegramStorage {
       return hit;
     }
 
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        const msg = await this._message(part, attempt > 0 && state.refRefresh);
-        const { dcId: dcDoc, loc } = this._location(msg, part);
-        const dcId = state.dcId || dcDoc;
-        const sender = await this._acquireSender(dcId);
-        const r = await this.client.invokeWithSender(new Api.upload.GetFile({
-          location: loc,
-          offset: bigInt(offset),
-          limit: CHUNK,
-          precise: false,
-          cdnSupported: false,
-        }), sender);
-        const buf = Buffer.from(r.bytes);
-        if (offset === 0) {
+    if (this._chunkInflight.has(lruKey)) {
+      return this._chunkInflight.get(lruKey);
+    }
+
+    const fetchPromise = (async () => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          const msg = await this._message(part, attempt > 0 && state.refRefresh);
+          const { dcId: dcDoc, loc } = this._location(msg, part);
+          const dcId = state.dcId || dcDoc;
+          const sender = await this._acquireSender(dcId);
+          const r = await this.client.invokeWithSender(new Api.upload.GetFile({
+            location: loc,
+            offset: bigInt(offset),
+            limit: CHUNK,
+            precise: false,
+            cdnSupported: false,
+          }), sender);
+          const buf = Buffer.from(r.bytes);
+          this._chunkLru.delete(lruKey);
           this._chunkLru.set(lruKey, buf);
-          while (this._chunkLru.size > 8) {
+          while (this._chunkLru.size > CHUNK_LRU_MAX) {
             const oldest = this._chunkLru.keys().next().value;
             this._chunkLru.delete(oldest);
           }
-        }
-        return buf;
-      } catch (e) {
-        const m = e.errorMessage || '';
-        if (e.code === 'ENOENT') throw e;
-        if (m.startsWith('FILE_REFERENCE')) { state.refRefresh = true; continue; }
-        if (e.newDc || m.startsWith('FILE_MIGRATE')) { state.dcId = e.newDc; continue; }
-        if (e.seconds) {
-          if (e.seconds > 60) {
-            this.quotaPausedUntil = Date.now() + e.seconds * 1000;
-            throw Object.assign(
-              new Error(`Telegram rate-limit cooldown: retry after ${e.seconds}s`),
-              { status: 429, retryAfter: e.seconds },
-            );
+          return buf;
+        } catch (e) {
+          const m = e.errorMessage || '';
+          if (e.code === 'ENOENT') throw e;
+          if (m.startsWith('FILE_REFERENCE')) { state.refRefresh = true; continue; }
+          if (e.newDc || m.startsWith('FILE_MIGRATE')) { state.dcId = e.newDc; continue; }
+          if (e.seconds) {
+            if (e.seconds > 60) {
+              this.quotaPausedUntil = Date.now() + e.seconds * 1000;
+              throw Object.assign(
+                new Error(`Telegram rate-limit cooldown: retry after ${e.seconds}s`),
+                { status: 429, retryAfter: e.seconds },
+              );
+            }
+            await new Promise((r) => setTimeout(r, e.seconds * 1000));
+            continue;
           }
-          await new Promise((r) => setTimeout(r, e.seconds * 1000));
-          continue;
+          if (attempt < 4) { await new Promise((r) => setTimeout(r, 500 * (attempt + 1))); continue; }
+          throw e;
         }
-        if (attempt < 4) { await new Promise((r) => setTimeout(r, 500 * (attempt + 1))); continue; }
-        throw e;
       }
+      throw new Error('Failed to download chunk from Telegram');
+    })();
+
+    this._chunkInflight.set(lruKey, fetchPromise);
+    try {
+      return await fetchPromise;
+    } finally {
+      this._chunkInflight.delete(lruKey);
     }
-    throw new Error('Failed to download chunk from Telegram');
+  }
+
+  _prefetchAhead(part, fromOffset, count, state) {
+    if (this.quotaPausedUntil > Date.now()) return;
+    const partSize = typeof part === 'object' && Number.isFinite(part.size) ? part.size : null;
+    for (let i = 0; i < count; i++) {
+      const o = fromOffset + i * CHUNK;
+      if (partSize !== null && o >= partSize) break;
+      const ref = typeof part === 'object' ? part.chat : null;
+      const msgId = typeof part === 'object' ? part.msgId : part;
+      const lruKey = `${ref ? `${ref.type}${ref.id || ''}` : 'tdc'}:${msgId}@${o}`;
+      if (this._chunkLru.has(lruKey) || this._chunkInflight.has(lruKey)) continue;
+      this._getChunk(part, o, state).catch(() => {});
+    }
   }
 
   _decryptSlice(part, offset, buf) {
@@ -725,12 +757,14 @@ class TelegramStorage {
     const state = {};
     const pending = [];
     let next = 0;
-    let parallel = 1;
-    let readCount = 0;
     const launch = () => {
-      while (pending.length < parallel && next < offsets.length) {
+      while (pending.length < PARALLEL_DL && next < offsets.length) {
         const o = offsets[next++];
         pending.push({ o, p: this._getChunk(part, o, state) });
+      }
+      if (next >= offsets.length && offsets.length > 0) {
+        const lastOffset = offsets[offsets.length - 1];
+        this._prefetchAhead(part, lastOffset + CHUNK, PREFETCH_AHEAD, state);
       }
     };
     launch();
@@ -738,7 +772,6 @@ class TelegramStorage {
       const { o, p } = pending.shift();
       const raw = await p;
       const buf = this._decryptSlice(part, o, raw);
-      if (++readCount >= 2) parallel = PARALLEL_DL;
       launch();
       const s = Math.max(start - o, 0);
       const e = Math.min(end - o + 1, buf.length);

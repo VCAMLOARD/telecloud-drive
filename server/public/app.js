@@ -11,6 +11,9 @@ let qrPollTimer = null;
 let activePreviewPath = '';
 let shareTargetPath = '';
 let lastShareCreatedPass = '';
+let activePersonFilter = null;
+let cachedPeople = [];
+let aiPollTimer = null;
 const selectedPaths = new Set();
 
 // Resumable priority upload queue state
@@ -18,7 +21,7 @@ const uploadQueue = [];
 let uploadLoopRunning = false;
 let uploadPaused = false;
 let uploadHalted = false;
-let activeXhr = null;
+const activeXhrs = new Set();
 let activeUploadId = null;
 
 const $ = (id) => document.getElementById(id);
@@ -194,6 +197,7 @@ async function refreshStatus() {
 
   $('statsPill').textContent = `${st.stats.files} files • ${fmtBytes(st.stats.bytes)}`;
   $('webdavUrlBox').textContent = st.webdavUrl;
+  if (st.ai) renderAiStatus(st.ai);
 }
 
 function renderBreadcrumbs() {
@@ -237,6 +241,84 @@ async function toggleEncryptEntry(entry) {
   } catch (err) { toast(err.message, 5000); }
 }
 
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif']);
+const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.3gp']);
+
+async function uploadThumbBlob(targetPath, blob) {
+  if (!blob || !blob.size) return false;
+  const r = await fetch(`/api/fs/thumb?path=${encodeURIComponent(targetPath)}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/jpeg' },
+    body: blob,
+  });
+  return r.ok;
+}
+
+function canvasToJpegBlob(srcW, srcH, drawFn) {
+  return new Promise((resolve) => {
+    const maxDim = 320;
+    const scale = Math.min(1, maxDim / Math.max(srcW || 1, srcH || 1));
+    const w = Math.max(1, Math.round(srcW * scale));
+    const h = Math.max(1, Math.round(srcH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return resolve(null);
+    drawFn(ctx, w, h);
+    canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.78);
+  });
+}
+
+async function makeThumbFromUrl(url, isVideo) {
+  if (!isVideo) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = async () => resolve(await canvasToJpegBlob(img.naturalWidth, img.naturalHeight, (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h)));
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+  }
+  return new Promise((resolve) => {
+    const vid = document.createElement('video');
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+    const cleanup = () => { try { vid.src = ''; vid.load(); } catch {} };
+    const timer = setTimeout(() => { cleanup(); resolve(null); }, 15000);
+    vid.onloadeddata = () => {
+      try {
+        const target = Number.isFinite(vid.duration) && vid.duration > 1.5 ? Math.min(1.5, vid.duration * 0.25) : 0.1;
+        vid.currentTime = target;
+      } catch {
+        clearTimeout(timer); cleanup(); resolve(null);
+      }
+    };
+    vid.onseeked = async () => {
+      clearTimeout(timer);
+      const blob = await canvasToJpegBlob(vid.videoWidth, vid.videoHeight, (ctx, w, h) => ctx.drawImage(vid, 0, 0, w, h));
+      cleanup();
+      resolve(blob);
+    };
+    vid.onerror = () => { clearTimeout(timer); cleanup(); resolve(null); };
+    vid.src = url;
+  });
+}
+
+async function generateThumbnailBlobFromFile(file) {
+  const ext = extOf(file.name);
+  const isImg = IMAGE_EXTS.has(ext);
+  const isVid = VIDEO_EXTS.has(ext);
+  if (!isImg && !isVid) return null;
+  const objUrl = URL.createObjectURL(file);
+  try {
+    return await makeThumbFromUrl(objUrl, isVid);
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
 function renderEntries(entries) {
   currentEntries = entries;
   selectedPaths.clear();
@@ -254,6 +336,7 @@ function renderEntries(entries) {
 
   for (const e of sorted) {
     const canDel = e.path !== '/Encrypted';
+    const peopleHint = e.people?.length ? ` • 👤 ${e.people.map((p) => p.name).join(', ')}` : '';
     if (viewMode === 'grid') {
       const tile = document.createElement('div');
       tile.className = 'file-tile';
@@ -279,14 +362,25 @@ function renderEntries(entries) {
       const iconEl = document.createElement('div');
       iconEl.className = 'tile-icon';
       iconEl.textContent = iconFor(e);
+      if (e.hasThumb && e.thumbUrl) {
+        const img = document.createElement('img');
+        img.className = 'tile-thumb';
+        img.loading = 'lazy';
+        img.alt = e.name;
+        img.src = e.thumbUrl;
+        img.onerror = () => img.replaceWith(iconEl);
+        top.appendChild(img);
+      } else {
+        top.appendChild(iconEl);
+      }
       const nameEl = document.createElement('div');
       nameEl.className = 'tile-name';
       nameEl.title = e.name;
       nameEl.textContent = `${e.name}${e.encrypted ? ' 🔒' : ''}`;
       const metaEl = document.createElement('div');
       metaEl.className = 'tile-meta';
-      metaEl.textContent = e.type === 'dir' ? 'Folder' : `${fmtBytes(e.size)} • ${new Date(e.mtime).toLocaleDateString()}`;
-      top.append(iconEl, nameEl, metaEl);
+      metaEl.textContent = (e.type === 'dir' ? 'Folder' : `${fmtBytes(e.size)} • ${new Date(e.mtime).toLocaleDateString()}`) + peopleHint;
+      top.append(nameEl, metaEl);
 
       const btns = document.createElement('div');
       btns.className = 'tile-btns';
@@ -347,14 +441,25 @@ function renderEntries(entries) {
     const iconSpan = document.createElement('span');
     iconSpan.className = 'file-icon';
     iconSpan.textContent = iconFor(e);
+    if (e.hasThumb && e.thumbUrl) {
+      const img = document.createElement('img');
+      img.className = 'row-thumb';
+      img.loading = 'lazy';
+      img.alt = e.name;
+      img.src = e.thumbUrl;
+      img.onerror = () => img.replaceWith(iconSpan);
+      main.appendChild(img);
+    } else {
+      main.appendChild(iconSpan);
+    }
     const nameSpan = document.createElement('span');
     nameSpan.className = 'file-name';
     nameSpan.textContent = `${e.name}${e.encrypted ? ' 🔒' : ''}`;
-    main.append(iconSpan, nameSpan);
+    main.append(nameSpan);
 
     const meta = document.createElement('div');
     meta.className = 'file-meta';
-    meta.textContent = e.type === 'dir' ? 'Folder' : `${fmtBytes(e.size)} • ${new Date(e.mtime).toLocaleDateString()}`;
+    meta.textContent = (e.type === 'dir' ? 'Folder' : `${fmtBytes(e.size)} • ${new Date(e.mtime).toLocaleDateString()}`) + peopleHint;
 
     const btns = document.createElement('div');
     btns.className = 'row-btns';
@@ -399,9 +504,11 @@ function renderEntries(entries) {
 }
 
 async function loadDir(dirPath = currentPath) {
+  activePersonFilter = null;
   const data = await api(`/api/fs/list?path=${encodeURIComponent(dirPath)}`);
   currentPath = data.path;
   renderBreadcrumbs();
+  renderPeopleStrip();
   renderEntries(data.entries);
 }
 
@@ -452,7 +559,7 @@ async function deleteItem(entry) {
 function putChunkWithProgress(url, blob, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    activeXhr = xhr;
+    activeXhrs.add(xhr);
     let lastTime = performance.now();
     let lastLoaded = 0;
 
@@ -472,7 +579,7 @@ function putChunkWithProgress(url, blob, onProgress) {
       onProgress(ev.loaded, bps);
     };
     xhr.onload = () => {
-      activeXhr = null;
+      activeXhrs.delete(xhr);
       if (xhr.status >= 200 && xhr.status < 300) {
         try { resolve(JSON.parse(xhr.responseText || '{}')); } catch { resolve({}); }
       } else {
@@ -482,11 +589,11 @@ function putChunkWithProgress(url, blob, onProgress) {
       }
     };
     xhr.onerror = () => {
-      activeXhr = null;
+      activeXhrs.delete(xhr);
       reject(new Error('Network interrupted'));
     };
     xhr.onabort = () => {
-      activeXhr = null;
+      activeXhrs.delete(xhr);
       reject(Object.assign(new Error('Upload aborted'), { aborted: true }));
     };
     xhr.send(blob);
@@ -530,7 +637,8 @@ async function processUploadQueue() {
   $('pauseUploadBtn').textContent = '⏸️ Pause';
   box.classList.remove('hidden');
 
-  const CHUNK_SIZE = 4 * 1024 * 1024;
+  const CHUNK_SIZE = 6 * 1024 * 1024;
+  const PARALLEL_LANES = 2;
   while (uploadQueue.length && !uploadHalted) {
     const job = uploadQueue.shift();
     const { file, targetPath, urgent, encrypt } = job;
@@ -540,55 +648,85 @@ async function processUploadQueue() {
       queueMeta.textContent = `Remaining in queue: ${uploadQueue.length}`;
       pct.textContent = '0%';
       fill.style.width = '0%';
-      speedEl.textContent = '↑ starting...';
+      speedEl.textContent = '↑ starting (2x parallel)...';
 
+      const thumbPromise = generateThumbnailBlobFromFile(file).catch(() => null);
       const init = await api('/api/upload/init', {
         method: 'POST',
         json: { path: targetPath, size: file.size, mtime: file.lastModified, mime: file.type, encrypt },
       });
       activeUploadId = init.uploadId;
 
-      let offset = 0;
-      let retries = 0;
-      while (offset < file.size && !uploadHalted) {
-        await waitWhilePaused();
-        if (uploadHalted) break;
+      const chunkSize = init.chunkSizeHint || CHUNK_SIZE;
+      const offsets = [];
+      for (let off = 0; off < file.size; off += chunkSize) offsets.push(off);
+      if (file.size === 0) offsets.push(0);
 
-        const end = Math.min(file.size, offset + CHUNK_SIZE);
-        const slice = file.slice(offset, end);
-        try {
-          await putChunkWithProgress(
-            `/api/upload/${init.uploadId}/chunk?offset=${offset}`,
-            slice,
-            (loaded, bps) => {
-              const cur = offset + loaded;
-              const p = Math.min(100, Math.round((cur / file.size) * 100));
-              pct.textContent = `${p}% (${fmtBytes(cur)})`;
-              fill.style.width = `${p}%`;
-              if (bps > 0) speedEl.textContent = `↑ ${fmtSpeed(bps)}`;
-            },
-          );
-          offset = end;
-          retries = 0;
-          const p = Math.round((offset / file.size) * 100);
-          pct.textContent = `${p}%`;
-          fill.style.width = `${p}%`;
-        } catch (err) {
-          if (uploadHalted) break;
-          if (err.aborted && uploadPaused) {
-            // Re-query byte offset after user resumes
+      let nextIdx = 0;
+      let completedBytes = 0;
+      const laneLoaded = new Map();
+      const laneBps = new Map();
+
+      const updateUiProgress = () => {
+        let inFlight = 0;
+        let totalBps = 0;
+        for (const v of laneLoaded.values()) inFlight += v;
+        for (const b of laneBps.values()) totalBps += b;
+        const cur = Math.min(file.size, completedBytes + inFlight);
+        const p = file.size > 0 ? Math.min(100, Math.round((cur / file.size) * 100)) : 100;
+        pct.textContent = `${p}% (${fmtBytes(cur)})`;
+        fill.style.width = `${p}%`;
+        if (totalBps > 0) speedEl.textContent = `↑ ${fmtSpeed(totalBps)}`;
+      };
+
+      const runLane = async (laneId) => {
+        while (!uploadHalted) {
+          await waitWhilePaused();
+          if (uploadHalted) return;
+          if (nextIdx >= offsets.length) return;
+          const off = offsets[nextIdx++];
+          const end = Math.min(file.size, off + chunkSize);
+          const slice = file.slice(off, end);
+          let retries = 0;
+          while (!uploadHalted) {
             await waitWhilePaused();
+            if (uploadHalted) return;
+            try {
+              laneLoaded.set(laneId, 0);
+              await putChunkWithProgress(
+                `/api/upload/${init.uploadId}/chunk?offset=${off}`,
+                slice,
+                (loaded, bps) => {
+                  laneLoaded.set(laneId, loaded);
+                  if (bps > 0) laneBps.set(laneId, bps);
+                  updateUiProgress();
+                },
+              );
+              laneLoaded.delete(laneId);
+              laneBps.delete(laneId);
+              completedBytes += (end - off);
+              updateUiProgress();
+              break;
+            } catch (err) {
+              laneLoaded.delete(laneId);
+              laneBps.delete(laneId);
+              if (uploadHalted) return;
+              if (err.aborted && uploadPaused) {
+                await waitWhilePaused();
+                continue;
+              }
+              if (retries >= 5) throw err;
+              retries++;
+              speedEl.textContent = `Retrying chunk (${retries}/5)...`;
+              await new Promise((r) => setTimeout(r, 1000 * retries));
+            }
           }
-          if (retries >= 5) throw err;
-          retries++;
-          speedEl.textContent = `Reconnecting (${retries}/5)...`;
-          await new Promise((r) => setTimeout(r, 1200 * retries));
-          try {
-            const st = await api(`/api/upload/${init.uploadId}/status`);
-            if (typeof st.received === 'number') offset = st.received;
-          } catch {}
         }
-      }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(PARALLEL_LANES, Math.max(1, offsets.length)) }, (_, i) => runLane(i)),
+      );
 
       if (uploadHalted) {
         await api(`/api/upload/${init.uploadId}`, { method: 'DELETE' }).catch(() => {});
@@ -596,6 +734,8 @@ async function processUploadQueue() {
       }
 
       await api(`/api/upload/${init.uploadId}/complete`, { method: 'POST' });
+      const thumbBlob = await thumbPromise;
+      if (thumbBlob) await uploadThumbBlob(targetPath, thumbBlob).catch(() => {});
       activeUploadId = null;
       toast(`Uploaded ${file.name}`);
       await loadDir(currentPath).catch(() => {});
@@ -619,7 +759,7 @@ $('pauseUploadBtn').onclick = () => {
   if (uploadPaused) {
     $('pauseUploadBtn').textContent = '▶️ Resume';
     $('uploadSpeed').textContent = 'Paused';
-    if (activeXhr) activeXhr.abort();
+    for (const x of [...activeXhrs]) x.abort();
   } else {
     $('pauseUploadBtn').textContent = '⏸️ Pause';
     $('uploadSpeed').textContent = 'Resuming...';
@@ -630,7 +770,7 @@ $('haltUploadBtn').onclick = async () => {
   uploadHalted = true;
   uploadPaused = false;
   uploadQueue.length = 0;
-  if (activeXhr) activeXhr.abort();
+  for (const x of [...activeXhrs]) x.abort();
   if (activeUploadId) {
     await api(`/api/upload/${activeUploadId}`, { method: 'DELETE' }).catch(() => {});
     activeUploadId = null;
@@ -729,7 +869,7 @@ async function enterApp() {
   $('loginView').classList.add('hidden');
   $('appView').classList.remove('hidden');
   $('sortSelect').value = sortMode;
-  await Promise.all([refreshStatus(), loadDir('/')]);
+  await Promise.all([refreshStatus(), loadPeople().catch(() => {}), loadDir('/')]);
 }
 
 $('loginForm').onsubmit = async (ev) => {
@@ -760,12 +900,14 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     const target = btn.dataset.tab;
-    ['driveTab', 'sharesTab', 'telegramTab', 'vaultTab', 'backupTab', 'devicesTab', 'usersTab'].forEach((id) => {
+    ['driveTab', 'peopleTab', 'sharesTab', 'telegramTab', 'vaultTab', 'backupTab', 'devicesTab', 'usersTab'].forEach((id) => {
       $(id).classList.toggle('hidden', id !== target);
     });
     if (target === 'devicesTab') {
       const p = await api('/api/pair');
       $('pairQrImg').src = p.qrDataUrl;
+    } else if (target === 'peopleTab') {
+      await loadPeople().catch(() => {});
     } else if (target === 'sharesTab') {
       await loadShares().catch(() => {});
     } else if (target === 'usersTab') {
@@ -1186,6 +1328,222 @@ $('saveEmailOtpBtn').onclick = async () => {
     toast('Email OTP recovery configured!');
     await refreshStatus();
   } catch (err) { toast(err.message, 5000); }
+};
+$('presetGmailBtn').onclick = () => {
+  $('smtpHost').value = 'smtp.gmail.com';
+  $('smtpPort').value = '465';
+  if ($('smtpUser').value.trim() && !$('smtpTo').value.trim()) $('smtpTo').value = $('smtpUser').value.trim();
+  toast('Applied Gmail SSL preset (use 16-char Google App Password)');
+};
+$('presetOutlookBtn').onclick = () => {
+  $('smtpHost').value = 'smtp-mail.outlook.com';
+  $('smtpPort').value = '587';
+  if ($('smtpUser').value.trim() && !$('smtpTo').value.trim()) $('smtpTo').value = $('smtpUser').value.trim();
+  toast('Applied Outlook STARTTLS preset');
+};
+$('presetYahooBtn').onclick = () => {
+  $('smtpHost').value = 'smtp.mail.yahoo.com';
+  $('smtpPort').value = '465';
+  if ($('smtpUser').value.trim() && !$('smtpTo').value.trim()) $('smtpTo').value = $('smtpUser').value.trim();
+  toast('Applied Yahoo SSL preset');
+};
+$('smtpUser').addEventListener('blur', () => {
+  if ($('smtpUser').value.trim() && !$('smtpTo').value.trim()) {
+    $('smtpTo').value = $('smtpUser').value.trim();
+  }
+});
+
+// Thumbnails & Gemini People AI
+$('genThumbsBtn').onclick = async () => {
+  const candidates = currentEntries.filter((e) => e.type === 'file' && !e.hasThumb && (IMAGE_EXTS.has(extOf(e.name)) || VIDEO_EXTS.has(extOf(e.name))));
+  if (!candidates.length) return toast('All photos & videos in this folder already have thumbnails!');
+  let done = 0;
+  toast(`Generating ${candidates.length} thumbnail(s)...`);
+  for (const e of candidates) {
+    try {
+      const signed = await api('/api/fs/sign', { method: 'POST', json: { path: e.path } });
+      const blob = await makeThumbFromUrl(signed.streamUrl, VIDEO_EXTS.has(extOf(e.name)));
+      if (blob && await uploadThumbBlob(e.path, blob)) done++;
+    } catch {}
+  }
+  toast(`Generated ${done}/${candidates.length} thumbnail(s)`);
+  await loadDir(currentPath);
+};
+
+function renderAiStatus(ai) {
+  $('aiKeyStatusBadge').textContent = ai.hasKey ? `(Saved: ${ai.keyMasked})` : '(Not set)';
+  if (ai.model) $('aiGeminiModel').value = ai.model;
+  const sp = ai.scanProgress || {};
+  const box = $('aiScanStatusBox');
+  if (sp.running) {
+    box.classList.remove('hidden');
+    box.textContent = `Scanning ${sp.done}/${sp.total}: ${sp.currentPath || '...'}${sp.lastError ? ` (Last note: ${sp.lastError})` : ''}`;
+    if (!aiPollTimer) {
+      aiPollTimer = setInterval(async () => {
+        try {
+          const st = await api('/api/ai/status');
+          renderAiStatus(st);
+          if (!st.scanProgress?.running) {
+            clearInterval(aiPollTimer);
+            aiPollTimer = null;
+            await loadPeople();
+            toast('AI person scan complete!');
+          }
+        } catch {}
+      }, 2000);
+    }
+  } else if (sp.total > 0) {
+    box.classList.remove('hidden');
+    box.textContent = `Last scan: ${sp.done}/${sp.total} media scanned • ${ai.personCount} person(s) found.${sp.lastError ? ` Note: ${sp.lastError}` : ''}`;
+  }
+}
+
+function renderPeopleStrip() {
+  const strip = $('peopleStrip');
+  if (!cachedPeople.length) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    return;
+  }
+  strip.classList.remove('hidden');
+  strip.innerHTML = '';
+  const allBtn = document.createElement('button');
+  allBtn.className = `person-chip${!activePersonFilter ? ' active' : ''}`;
+  allBtn.textContent = `All Files`;
+  allBtn.onclick = () => loadDir(currentPath);
+  strip.appendChild(allBtn);
+
+  for (const p of cachedPeople) {
+    const chip = document.createElement('button');
+    chip.className = `person-chip${activePersonFilter === p.id ? ' active' : ''}`;
+    chip.onclick = () => filterByPerson(p.id);
+    const img = document.createElement('img');
+    img.className = 'person-avatar';
+    img.src = p.avatarUrl;
+    img.alt = p.name;
+    img.onerror = () => { img.style.display = 'none'; };
+    const lbl = document.createElement('span');
+    lbl.textContent = `${p.name} (${p.count})`;
+    chip.append(img, lbl);
+    strip.appendChild(chip);
+  }
+}
+
+function renderPeopleGrid() {
+  const grid = $('peopleGrid');
+  const srcSel = $('mergeSourceSelect');
+  const dstSel = $('mergeTargetSelect');
+  grid.innerHTML = '';
+  srcSel.innerHTML = '';
+  dstSel.innerHTML = '';
+  if (!cachedPeople.length) {
+    grid.innerHTML = '<p style="color:var(--muted)">No people detected yet. Generate thumbnails and click "Scan Media for People".</p>';
+    return;
+  }
+  for (const p of cachedPeople) {
+    for (const sel of [srcSel, dstSel]) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = `${p.name} (${p.count})`;
+      sel.appendChild(o);
+    }
+    const card = document.createElement('div');
+    card.className = 'person-card';
+    const img = document.createElement('img');
+    img.src = p.avatarUrl;
+    img.alt = p.name;
+    img.title = `Click to view all media of ${p.name}`;
+    img.onclick = () => filterByPerson(p.id);
+    const title = document.createElement('strong');
+    title.textContent = p.name;
+    const meta = document.createElement('span');
+    meta.style.fontSize = '12px';
+    meta.style.color = 'var(--muted)';
+    meta.textContent = `${p.count} photo/video(s)`;
+    const btnRow = document.createElement('div');
+    btnRow.style.display = 'flex';
+    btnRow.style.gap = '6px';
+    const bView = document.createElement('button');
+    bView.textContent = 'View';
+    bView.style.padding = '4px 8px';
+    bView.style.fontSize = '12px';
+    bView.onclick = () => filterByPerson(p.id);
+    const bRename = document.createElement('button');
+    bRename.textContent = 'Rename';
+    bRename.style.padding = '4px 8px';
+    bRename.style.fontSize = '12px';
+    bRename.onclick = async () => {
+      const next = prompt(`Name for "${p.name}":`, p.unnamed ? '' : p.name);
+      if (!next || !next.trim()) return;
+      await api(`/api/ai/people/${encodeURIComponent(p.id)}/rename`, { method: 'POST', json: { name: next.trim() } });
+      toast(`Renamed to ${next.trim()}`);
+      await loadPeople();
+    };
+    btnRow.append(bView, bRename);
+    card.append(img, title, meta, btnRow);
+    grid.appendChild(card);
+  }
+}
+
+async function loadPeople() {
+  const res = await api('/api/ai/people');
+  cachedPeople = res.people || [];
+  renderPeopleStrip();
+  renderPeopleGrid();
+}
+
+async function filterByPerson(personId) {
+  const res = await api(`/api/ai/people?personId=${encodeURIComponent(personId)}`);
+  activePersonFilter = personId;
+  // Switch back to Drive tab to show filtered results
+  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'driveTab'));
+  ['driveTab', 'peopleTab', 'sharesTab', 'telegramTab', 'vaultTab', 'backupTab', 'devicesTab', 'usersTab'].forEach((id) => {
+    $(id).classList.toggle('hidden', id !== 'driveTab');
+  });
+  renderPeopleStrip();
+  renderEntries(res.files || []);
+}
+
+$('saveAiConfigBtn').onclick = async () => {
+  try {
+    const keyVal = $('aiGeminiKey').value.trim();
+    const body = { model: $('aiGeminiModel').value };
+    if (keyVal) body.apiKey = keyVal;
+    const st = await api('/api/ai/config', { method: 'POST', json: body });
+    $('aiGeminiKey').value = '';
+    renderAiStatus(st);
+    toast('Gemini AI settings saved!');
+  } catch (err) { toast(err.message, 4500); }
+};
+$('scanPeopleBtn').onclick = async () => {
+  try {
+    const st = await api('/api/ai/scan', { method: 'POST', json: { force: false } });
+    renderAiStatus(st);
+    toast('Started Gemini AI scan in background!');
+  } catch (err) { toast(err.message, 5000); }
+};
+$('refreshPeopleBtn').onclick = () => loadPeople().catch((e) => toast(e.message));
+$('mergePeopleBtn').onclick = async () => {
+  try {
+    await api('/api/ai/people/merge', {
+      method: 'POST',
+      json: { sourceId: $('mergeSourceSelect').value, targetId: $('mergeTargetSelect').value },
+    });
+    toast('People merged!');
+    await loadPeople();
+  } catch (err) { toast(err.message, 4500); }
+};
+$('previewPeopleBtn').onclick = async () => {
+  if (!activePreviewPath) return;
+  try {
+    const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(activePreviewPath)}`);
+    const names = (cur.people || []).map((p) => p.name).join(', ') || 'None';
+    const newName = prompt(`Tagged people: ${names}\n\nEnter a person name to tag in this file (or leave blank to cancel):`);
+    if (!newName || !newName.trim()) return;
+    await api('/api/ai/file/tag', { method: 'POST', json: { path: activePreviewPath, newName: newName.trim() } });
+    toast(`Tagged "${newName.trim()}"`);
+    await Promise.all([loadPeople(), loadDir(currentPath)]);
+  } catch (err) { toast(err.message, 4500); }
 };
 $('disableEmailOtpBtn').onclick = async () => {
   await api('/api/vault/recovery/disable', { method: 'POST', json: { method: 'email' } });

@@ -2,13 +2,19 @@ package com.telecloud.drive
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.LruCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,10 +34,13 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
@@ -40,6 +49,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
@@ -50,6 +60,7 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -89,7 +100,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -104,6 +119,7 @@ import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -134,6 +150,74 @@ fun queryFileMeta(context: Context, uri: Uri): Triple<String, Long, String?> {
     }
     val mime = context.contentResolver.getType(uri)
     return Triple(name, size, mime)
+}
+
+private object ThumbMemCache {
+    private val cache = LruCache<String, Bitmap>(96)
+    fun get(key: String): Bitmap? = if (key.isBlank()) null else cache.get(key)
+    fun put(key: String, bmp: Bitmap) {
+        if (key.isNotBlank()) cache.put(key, bmp)
+    }
+    fun clear() = cache.evictAll()
+}
+
+@Composable
+private fun RemoteThumbOrIcon(
+    api: ApiClient,
+    cacheKey: String,
+    thumbUrl: String,
+    fallbackIcon: ImageVector,
+    fallbackTint: Color,
+    modifier: Modifier,
+    iconSize: androidx.compose.ui.unit.Dp
+) {
+    var bmp by remember(cacheKey, thumbUrl) { mutableStateOf(ThumbMemCache.get(cacheKey)) }
+    LaunchedEffect(cacheKey, thumbUrl) {
+        if (bmp == null && thumbUrl.isNotBlank()) {
+            val loaded = withContext(Dispatchers.IO) {
+                try {
+                    val bytes = api.fetchBinaryUrl(thumbUrl) ?: return@withContext null
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (loaded != null) {
+                ThumbMemCache.put(cacheKey, loaded)
+                bmp = loaded
+            }
+        }
+    }
+    if (bmp != null) {
+        Image(
+            bitmap = bmp!!.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            Icon(fallbackIcon, contentDescription = null, tint = fallbackTint, modifier = Modifier.size(iconSize))
+        }
+    }
+}
+
+private fun bitmapToThumbJpeg(src: Bitmap?, maxDim: Int = 320): ByteArray? {
+    if (src == null) return null
+    return try {
+        val w = src.width.coerceAtLeast(1)
+        val h = src.height.coerceAtLeast(1)
+        val scale = minOf(1f, maxDim.toFloat() / maxOf(w, h).toFloat())
+        val tw = (w * scale).toInt().coerceAtLeast(1)
+        val th = (h * scale).toInt().coerceAtLeast(1)
+        val scaled = if (tw != w || th != h) Bitmap.createScaledBitmap(src, tw, th, true) else src
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+        if (scaled !== src) scaled.recycle()
+        baos.toByteArray()
+    } catch (_: Exception) {
+        null
+    }
 }
 
 private fun randomSharePassword(len: Int = 10): String {
@@ -286,18 +370,55 @@ fun DriveExplorerTab(
     var activeShares by remember { mutableStateOf<List<ShareLink>>(emptyList()) }
 
     var viewerData by remember { mutableStateOf<Pair<DriveEntry, SignedUrls>?>(null) }
+    var peopleList by remember { mutableStateOf<List<PersonSummary>>(emptyList()) }
+    var activePersonId by remember { mutableStateOf<String?>(null) }
+    var showPeopleManager by remember { mutableStateOf(false) }
+    var tagPersonEntry by remember { mutableStateOf<DriveEntry?>(null) }
+    var generatingThumbs by remember { mutableStateOf(false) }
 
-    fun reload(path: String = currentPath) {
+    fun reloadPeople() {
+        scope.launch {
+            try {
+                val (ppl, _) = withContext(Dispatchers.IO) { api.getPeople(null) }
+                peopleList = ppl
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun filterByPerson(personId: String?) {
+        activePersonId = personId
+        if (personId == null) {
+            reload(currentPath)
+            return
+        }
         scope.launch {
             loading = true
             try {
-                val (res, st) = withContext(Dispatchers.IO) {
+                val (ppl, files) = withContext(Dispatchers.IO) { api.getPeople(personId) }
+                peopleList = ppl
+                entries = files
+            } catch (e: Exception) {
+                onNotify(e.message ?: "Failed to filter by person")
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    fun reload(path: String = currentPath) {
+        activePersonId = null
+        scope.launch {
+            loading = true
+            try {
+                val (res, st, ppl) = withContext(Dispatchers.IO) {
                     val listRes = if (searchQuery.isNotBlank()) api.search(searchQuery, path) else api.list(path)
                     val stRes = try { api.getStatus() } catch (_: Exception) { null }
-                    listRes to stRes
+                    val pplRes = try { api.getPeople(null).first } catch (_: Exception) { emptyList() }
+                    Triple(listRes, stRes, pplRes)
                 }
                 entries = res
                 if (st != null) serverStatus = st
+                peopleList = ppl
                 currentPath = path
                 selectedPaths = emptySet()
             } catch (e: Exception) {
@@ -459,6 +580,66 @@ fun DriveExplorerTab(
                     Text("Delete (${selectedPaths.size})")
                 }
             }
+            OutlinedButton(
+                enabled = !generatingThumbs,
+                onClick = {
+                    val targets = entries.filter { !it.isDir && !it.hasThumb && (it.ext in SyncRule.IMAGE_EXTS || it.ext in SyncRule.VIDEO_EXTS) }
+                    if (targets.isEmpty()) {
+                        onNotify("All photos & videos here already have thumbnails")
+                        return@OutlinedButton
+                    }
+                    generatingThumbs = true
+                    scope.launch {
+                        var done = 0
+                        withContext(Dispatchers.IO) {
+                            for (e in targets) {
+                                try {
+                                    val signed = api.signUrls(e.path)
+                                    val jpg = if (e.ext in SyncRule.IMAGE_EXTS) {
+                                        val bytes = api.fetchBinaryUrl(signed.streamUrl) ?: continue
+                                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                        var sample = 1
+                                        while (opts.outWidth / sample > 640 || opts.outHeight / sample > 640) sample *= 2
+                                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+                                        val out = bitmapToThumbJpeg(bmp)
+                                        bmp?.recycle()
+                                        out
+                                    } else {
+                                        val mmr = MediaMetadataRetriever()
+                                        try {
+                                            mmr.setDataSource(signed.streamUrl, emptyMap())
+                                            val fr = mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                                ?: mmr.getFrameAtTime(0L)
+                                            val out = bitmapToThumbJpeg(fr)
+                                            fr?.recycle()
+                                            out
+                                        } finally {
+                                            try { mmr.release() } catch (_: Exception) {}
+                                        }
+                                    }
+                                    if (jpg != null) {
+                                        api.uploadThumb(e.path, jpg)
+                                        done++
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                        }
+                        generatingThumbs = false
+                        onNotify("Generated $done/${targets.size} thumbnail(s)")
+                        reload(currentPath)
+                    }
+                }
+            ) {
+                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (generatingThumbs) "Caching..." else "Thumbs")
+            }
+            OutlinedButton(onClick = { showPeopleManager = true; reloadPeople() }) {
+                Icon(Icons.Default.Face, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("People")
+            }
             OutlinedButton(onClick = {
                 showSharesManager = true
                 scope.launch {
@@ -491,6 +672,38 @@ fun DriveExplorerTab(
                 acc += "/$seg"
                 val dest = acc
                 FilterChip(selected = currentPath == dest, onClick = { searchQuery = ""; reload(dest) }, label = { Text(seg) })
+            }
+        }
+
+        if (peopleList.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = activePersonId == null,
+                    onClick = { filterByPerson(null) },
+                    label = { Text("All") }
+                )
+                peopleList.forEach { person ->
+                    FilterChip(
+                        selected = activePersonId == person.id,
+                        onClick = { filterByPerson(person.id) },
+                        leadingIcon = {
+                            RemoteThumbOrIcon(
+                                api = api,
+                                cacheKey = "av:${person.id}",
+                                thumbUrl = person.avatarUrl,
+                                fallbackIcon = Icons.Default.Face,
+                                fallbackTint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(22.dp).clip(CircleShape),
+                                iconSize = 18.dp
+                            )
+                        },
+                        label = { Text("${person.name} (${person.count})") }
+                    )
+                }
             }
         }
 
@@ -550,12 +763,24 @@ fun DriveExplorerTab(
                             if (selectMode && entry.path != "/Encrypted") {
                                 Checkbox(checked = entry.path in selectedPaths, onCheckedChange = { toggleSelect(entry) })
                             }
-                            Icon(
-                                iconForEntry(entry),
-                                contentDescription = null,
-                                tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8),
-                                modifier = Modifier.size(36.dp)
-                            )
+                            if (!entry.isDir && entry.hasThumb && entry.thumbUrl.isNotBlank()) {
+                                RemoteThumbOrIcon(
+                                    api = api,
+                                    cacheKey = "th:${entry.path}",
+                                    thumbUrl = entry.thumbUrl,
+                                    fallbackIcon = iconForEntry(entry),
+                                    fallbackTint = Color(0xFF94A3B8),
+                                    modifier = Modifier.fillMaxWidth().height(92.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF0B1120)),
+                                    iconSize = 36.dp
+                                )
+                            } else {
+                                Icon(
+                                    iconForEntry(entry),
+                                    contentDescription = null,
+                                    tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(36.dp)
+                                )
+                            }
                             Text(
                                 entry.name + if (entry.encrypted) " 🔒" else "",
                                 fontWeight = FontWeight.Medium,
@@ -602,11 +827,23 @@ fun DriveExplorerTab(
                             if (selectMode && entry.path != "/Encrypted") {
                                 Checkbox(checked = entry.path in selectedPaths, onCheckedChange = { toggleSelect(entry) })
                             }
-                            Icon(
-                                iconForEntry(entry),
-                                contentDescription = null,
-                                tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8)
-                            )
+                            if (!entry.isDir && entry.hasThumb && entry.thumbUrl.isNotBlank()) {
+                                RemoteThumbOrIcon(
+                                    api = api,
+                                    cacheKey = "th:${entry.path}",
+                                    thumbUrl = entry.thumbUrl,
+                                    fallbackIcon = iconForEntry(entry),
+                                    fallbackTint = Color(0xFF94A3B8),
+                                    modifier = Modifier.size(42.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF0B1120)),
+                                    iconSize = 24.dp
+                                )
+                            } else {
+                                Icon(
+                                    iconForEntry(entry),
+                                    contentDescription = null,
+                                    tint = if (entry.isDir) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+                                )
+                            }
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -615,10 +852,13 @@ fun DriveExplorerTab(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                val pplNote = if (entry.people.isNotEmpty()) " • 👤 ${entry.people.joinToString { it.name }}" else ""
                                 Text(
-                                    text = if (entry.isDir) "Folder" else "${formatBytes(entry.size)} • ${Date(entry.mtime).let { SimpleDateFormat("MMM d", Locale.US).format(it) }}",
+                                    text = (if (entry.isDir) "Folder" else "${formatBytes(entry.size)} • ${Date(entry.mtime).let { SimpleDateFormat("MMM d", Locale.US).format(it) }}") + pplNote,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF94A3B8)
+                                    color = Color(0xFF94A3B8),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             if (!entry.isDir) {
@@ -774,6 +1014,10 @@ fun DriveExplorerTab(
                         }
                         OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
                             activeActionEntry = null
+                            tagPersonEntry = entry
+                        }) { Text("👤 Tag / Name Person") }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                            activeActionEntry = null
                             shareEntry = entry
                         }) { Text("Share Link (Password / View-Only)") }
                         OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
@@ -795,6 +1039,148 @@ fun DriveExplorerTab(
                 },
                 confirmButton = { TextButton(onClick = { activeActionEntry = null }) { Text("Close") } }
             )
+        }
+
+        tagPersonEntry?.let { entry ->
+            var personNameInput by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { tagPersonEntry = null },
+                title = { Text("Tag Person in ${entry.name}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (entry.people.isNotEmpty()) {
+                            Text("Tagged: ${entry.people.joinToString { it.name }}", color = Color(0xFF38BDF8), style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (peopleList.isNotEmpty()) {
+                            Text("Tap an existing person:", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                peopleList.forEach { p ->
+                                    FilterChip(selected = false, onClick = {
+                                        scope.launch {
+                                            try {
+                                                withContext(Dispatchers.IO) { api.tagFilePerson(entry.path, personId = p.id) }
+                                                tagPersonEntry = null
+                                                onNotify("Tagged ${p.name}")
+                                                reload(currentPath)
+                                            } catch (e: Exception) { onNotify(e.message ?: "Tag failed") }
+                                        }
+                                    }, label = { Text(p.name) })
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = personNameInput,
+                            onValueChange = { personNameInput = it },
+                            label = { Text("Or enter new person name") },
+                            singleLine = true
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(enabled = personNameInput.isNotBlank(), onClick = {
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { api.tagFilePerson(entry.path, newName = personNameInput) }
+                                tagPersonEntry = null
+                                onNotify("Tagged $personNameInput")
+                                reload(currentPath)
+                            } catch (e: Exception) { onNotify(e.message ?: "Tag failed") }
+                        }
+                    }) { Text("Tag") }
+                },
+                dismissButton = { TextButton(onClick = { tagPersonEntry = null }) { Text("Close") } }
+            )
+        }
+
+        if (showPeopleManager) {
+            var renameTarget by remember { mutableStateOf<PersonSummary?>(null) }
+            var renameInput by remember { mutableStateOf("") }
+            var mergeSource by remember { mutableStateOf<PersonSummary?>(null) }
+            AlertDialog(
+                onDismissRequest = { showPeopleManager = false },
+                title = { Text("People & Gemini Face Grouping") },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                            scope.launch {
+                                try {
+                                    val st = withContext(Dispatchers.IO) { api.startAiScan(false) }
+                                    onNotify("Scanning ${st.scanTotal} media item(s) with Gemini AI...")
+                                } catch (e: Exception) { onNotify(e.message ?: "Set Gemini API Key in Settings first") }
+                            }
+                        }) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Scan Cached Thumbnails with Gemini")
+                        }
+                        if (peopleList.isEmpty()) {
+                            Text("No people recognized yet. Generate Thumbnails, set your Gemini API key in Settings, and tap Scan.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        } else {
+                            peopleList.forEach { p ->
+                                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        RemoteThumbOrIcon(
+                                            api = api,
+                                            cacheKey = "av:${p.id}",
+                                            thumbUrl = p.avatarUrl,
+                                            fallbackIcon = Icons.Default.Face,
+                                            fallbackTint = Color(0xFF38BDF8),
+                                            modifier = Modifier.size(44.dp).clip(CircleShape).background(Color(0xFF0B1120)),
+                                            iconSize = 26.dp
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(p.name, fontWeight = FontWeight.SemiBold)
+                                            Text("${p.count} photo/video(s)", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                                        }
+                                        TextButton(onClick = { showPeopleManager = false; filterByPerson(p.id) }) { Text("View") }
+                                        TextButton(onClick = { renameTarget = p; renameInput = if (p.unnamed) "" else p.name }) { Text("Name") }
+                                        if (mergeSource == null) {
+                                            TextButton(onClick = { mergeSource = p; onNotify("Now tap Merge-Into on target person") }) { Text("Merge") }
+                                        } else if (mergeSource!!.id != p.id) {
+                                            TextButton(onClick = {
+                                                val src = mergeSource!!
+                                                mergeSource = null
+                                                scope.launch {
+                                                    try {
+                                                        withContext(Dispatchers.IO) { api.mergePeople(src.id, p.id) }
+                                                        onNotify("Merged ${src.name} into ${p.name}")
+                                                        reloadPeople()
+                                                    } catch (e: Exception) { onNotify(e.message ?: "Merge failed") }
+                                                }
+                                            }) { Text("Into ${p.name}") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { showPeopleManager = false }) { Text("Close") } }
+            )
+            renameTarget?.let { rt ->
+                AlertDialog(
+                    onDismissRequest = { renameTarget = null },
+                    title = { Text("Name Person") },
+                    text = { OutlinedTextField(value = renameInput, onValueChange = { renameInput = it }, label = { Text("Name (e.g. Mom, Dad)") }, singleLine = true) },
+                    confirmButton = {
+                        Button(onClick = {
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { api.renamePerson(rt.id, renameInput) }
+                                    renameTarget = null
+                                    reloadPeople()
+                                    onNotify("Named ${renameInput.trim()}")
+                                } catch (e: Exception) { onNotify(e.message ?: "Rename failed") }
+                            }
+                        }) { Text("Save") }
+                    },
+                    dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }
+                )
+            }
         }
 
         moveEntry?.let { entry ->
@@ -1325,11 +1711,20 @@ fun BackupAndSettingsTab(
     var showTgCode by remember { mutableStateOf(false) }
     var showTg2fa by remember { mutableStateOf(false) }
 
+    var aiStatus by remember { mutableStateOf<AiStatus?>(null) }
+    var aiKeyInput by remember { mutableStateOf("") }
+    var aiModelInput by remember { mutableStateOf("gemini-3.8-flash") }
+
     fun loadStatus() {
         scope.launch {
             try {
                 val st = withContext(Dispatchers.IO) { api.getStatus() }
                 status = st
+                val ai = withContext(Dispatchers.IO) { try { api.getAiStatus() } catch (_: Exception) { null } }
+                if (ai != null) {
+                    aiStatus = ai
+                    aiModelInput = ai.model
+                }
                 if (st.role == "admin") {
                     familyUsers = withContext(Dispatchers.IO) { api.listUsers() }
                 }
@@ -1359,6 +1754,57 @@ fun BackupAndSettingsTab(
                     tempCacheBytes = getTempCacheBytes(context)
                     onNotify("Cleared ${formatBytes(freed)} temp cache")
                 }) { Text("Clear App Temp Cache") }
+            }
+        }
+
+        // 1.5 Gemini AI People & Face Recognition Card
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFF38BDF8))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Gemini AI Face & People Tagging", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+                Text(
+                    if (aiStatus?.hasKey == true) "Key saved (${aiStatus?.keyMasked}) • Model: ${aiStatus?.model} • ${aiStatus?.personCount} people"
+                    else "Paste your Gemini API key to recognize people in photos & videos and filter by person like Google Photos.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (aiStatus?.hasKey == true) Color(0xFF4ADE80) else Color(0xFF94A3B8)
+                )
+                OutlinedTextField(
+                    value = aiKeyInput,
+                    onValueChange = { aiKeyInput = it },
+                    label = { Text("Gemini API Key (leave blank to keep saved)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("gemini-3.8-flash", "gemini-3-flash-preview", "gemini-4-neon").forEach { m ->
+                        FilterChip(selected = aiModelInput == m, onClick = { aiModelInput = m }, label = { Text(m) })
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        scope.launch {
+                            try {
+                                val next = withContext(Dispatchers.IO) { api.setAiConfig(aiKeyInput.ifBlank { null }, aiModelInput) }
+                                aiStatus = next
+                                aiKeyInput = ""
+                                onNotify("Gemini AI config saved!")
+                            } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                        }
+                    }) { Text("Save AI Config") }
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            try {
+                                val next = withContext(Dispatchers.IO) { api.startAiScan(false) }
+                                aiStatus = next
+                                onNotify("Started scanning ${next.scanTotal} media item(s)")
+                            } catch (e: Exception) { onNotify(e.message ?: "Scan failed") }
+                        }
+                    }) { Text("Scan Now") }
+                }
             }
         }
 
