@@ -164,7 +164,8 @@ class WebDavHandler {
       return res.end(req.method === 'HEAD' ? '' : `<!doctype html><meta charset="utf-8"><h3>${escXml(node.path)}</h3><ul>${items}</ul>`);
     }
     if ((node.parts || []).some((x) => x.cx) && !this.storage.masterKey) {
-      res.writeHead(403);
+      this.log(`WebDAV GET blocked (Vault locked): ${p}`);
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('Encrypted file: unlock the Encryption Vault first.');
     }
     const size = node.size || 0;
@@ -191,6 +192,7 @@ class WebDavHandler {
     };
     if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
     res.writeHead(status, headers);
+    try { req.socket?.setNoDelay?.(true); } catch {}
     if (req.method === 'HEAD' || size === 0) return res.end();
 
     let aborted = false;

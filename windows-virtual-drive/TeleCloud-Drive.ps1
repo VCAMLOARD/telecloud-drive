@@ -154,15 +154,39 @@ function Mount-Drive {
     Save-Settings $url $user $pass $drive $cache $chkAuto.Checked
     Write-RcloneConfig $url $user $pass
 
+    try {
+        $pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:${pass}"))
+        $stRes = Invoke-RestMethod -Uri "$url/api/status" -Method Get -Headers @{ Authorization = "Basic $pair" } -TimeoutSec 10
+        if ($stRes.vault -and $stRes.vault.enabled) {
+            if ($stRes.vault.unlocked) {
+                $lblVault.Text = "Vault: Unlocked"
+                $lblVault.ForeColor = [System.Drawing.Color]::LightGreen
+            } else {
+                $lblVault.Text = "Vault: LOCKED"
+                $lblVault.ForeColor = [System.Drawing.Color]::Gold
+                Update-Log "WARNING: Encryption Vault is LOCKED! Click 'Unlock Encryption Vault' to view encrypted photos/files."
+            }
+        } else {
+            $lblVault.Text = "Vault: Off"
+            $lblVault.ForeColor = [System.Drawing.Color]::LightGray
+        }
+    } catch {
+        Update-Log "Status check note: $($_.Exception.Message)"
+    }
+
     $args = @(
         "mount", "telecloud:", $drive,
         "--config", "`"$RcloneConf`"",
         "--volname", "`"TeleCloud Drive`"",
-        "--vfs-cache-mode", "writes",
+        "--vfs-cache-mode", "full",
         "--vfs-cache-max-size", $cache,
         "--vfs-cache-max-age", "24h",
         "--vfs-read-chunk-size", "4M",
         "--vfs-read-chunk-size-limit", "32M",
+        "--vfs-read-ahead", "16M",
+        "--contimeout", "15s",
+        "--timeout", "60s",
+        "--low-level-retries", "3",
         "--dir-cache-time", "15s",
         "--cache-dir", "`"$CacheDir`"",
         "--network-mode"
@@ -336,6 +360,34 @@ function Upload-LargeFiles {
     }
 }
 
+function Unlock-ServerVault {
+    $url = $txtUrl.Text.Trim().TrimEnd('/')
+    $user = $txtUser.Text.Trim()
+    $pass = $txtPass.Text
+    if ([string]::IsNullOrWhiteSpace($url) -or [string]::IsNullOrWhiteSpace($pass)) {
+        [System.Windows.Forms.MessageBox]::Show("Enter Server URL, Username, and Password first.", "TeleCloud Drive") | Out-Null
+        return
+    }
+    $vaultPass = [Microsoft.VisualBasic.Interaction]::InputBox("Enter your Encryption Vault Passphrase (unlocks encrypted photos & files on this server):", "Unlock Encryption Vault", "")
+    if ([string]::IsNullOrWhiteSpace($vaultPass)) { return }
+    try {
+        $pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:${pass}"))
+        $body = @{ passphrase = $vaultPass } | ConvertTo-Json
+        $res = Invoke-RestMethod -Uri "$url/api/vault/unlock" -Method Post -Headers @{ Authorization = "Basic $pair" } -ContentType "application/json" -Body $body
+        if ($res.requires2fa) {
+            [System.Windows.Forms.MessageBox]::Show("2FA is enabled on your Vault. Please complete Vault unlock from the Android app or Web Console.", "TeleCloud Drive", "OK", "Information") | Out-Null
+            return
+        }
+        $lblVault.Text = "Vault: Unlocked"
+        $lblVault.ForeColor = [System.Drawing.Color]::LightGreen
+        Update-Log "Encryption Vault unlocked! Encrypted files in $($cmbDrive.SelectedItem)\ are now readable."
+        [System.Windows.Forms.MessageBox]::Show("Encryption Vault unlocked!", "TeleCloud Drive", "OK", "Information") | Out-Null
+    } catch {
+        Update-Log "Vault unlock failed: $($_.Exception.Message)"
+        [System.Windows.Forms.MessageBox]::Show("Vault unlock failed: $($_.Exception.Message)", "TeleCloud Drive", "OK", "Error") | Out-Null
+    }
+}
+
 function Update-StartupShortcut([bool]$enable) {
     if ($enable) {
         $ws = New-Object -ComObject WScript.Shell
@@ -355,7 +407,7 @@ $saved = Load-Settings
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "TeleCloud Drive - Windows 11 Virtual Drive"
-$form.Size = New-Object System.Drawing.Size(540, 650)
+$form.Size = New-Object System.Drawing.Size(540, 690)
 $form.StartPosition = "CenterScreen"
 $form.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
@@ -444,9 +496,13 @@ $chkAutoPurge.Text = "Auto-clear local temp cache"
 $chkAutoPurge.Location = New-Object System.Drawing.Point(290, 386); $chkAutoPurge.AutoSize = $true
 $form.Controls.Add($chkAutoPurge)
 
-Add-Label "Activity Log:" 20 416
+$btnUnlockVault = Add-Button "Unlock Encryption Vault (to open Encrypted Photos/Files)" 20 414 345 32
+$lblVault = Add-Label "Vault: Not checked" 375 421
+$lblVault.ForeColor = [System.Drawing.Color]::LightGray
+
+Add-Label "Activity Log:" 20 456
 $txtLog = New-Object System.Windows.Forms.TextBox
-$txtLog.Location = New-Object System.Drawing.Point(20, 438); $txtLog.Size = New-Object System.Drawing.Size(485, 160)
+$txtLog.Location = New-Object System.Drawing.Point(20, 478); $txtLog.Size = New-Object System.Drawing.Size(485, 160)
 $txtLog.Multiline = $true; $txtLog.ReadOnly = $true; $txtLog.ScrollBars = "Vertical"
 $txtLog.BackColor = [System.Drawing.Color]::FromArgb(2, 6, 23); $txtLog.ForeColor = [System.Drawing.Color]::LightGray
 $form.Controls.Add($txtLog)
@@ -470,6 +526,7 @@ $btnHaltUpload.Add_Click({
     $script:UploadPaused = $false
     Update-Log "Halt requested - stopping upload..."
 })
+$btnUnlockVault.Add_Click({ Unlock-ServerVault })
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $trayMenu.Items.Add("Show Window", $null, { $form.Show(); $form.WindowState = "Normal" }) | Out-Null
