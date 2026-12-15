@@ -130,7 +130,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal val appAsyncScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -138,6 +137,8 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+internal val appAsyncScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 fun queryFileMeta(context: Context, uri: Uri): Triple<String, Long, String?> {
     var name = "file_${System.currentTimeMillis()}"
