@@ -601,7 +601,7 @@ object TransferManager {
         val laneInFlight = ConcurrentHashMap<Int, Int>()
         val lastSpeedMs = AtomicLong(System.currentTimeMillis())
         val lastSpeedBytes = AtomicLong(0L)
-        @Volatile var currentSpeedBps = 0L
+        val currentSpeedBps = AtomicLong(0L)
 
         fun refreshProgress() {
             var inflightSum = 0L
@@ -615,12 +615,12 @@ object TransferManager {
             if (dt >= 400L && lastSpeedMs.compareAndSet(prevMs, now)) {
                 val prevB = lastSpeedBytes.getAndSet(curDone)
                 val dBytes = (curDone - prevB).coerceAtLeast(0L)
-                currentSpeedBps = (dBytes * 1000L) / dt
+                currentSpeedBps.set((dBytes * 1000L) / dt)
             }
             _state.value = _state.value.copy(
                 doneBytes = curDone,
                 totalBytes = knownSize ?: curDone,
-                upSpeedBps = currentSpeedBps,
+                upSpeedBps = currentSpeedBps.get(),
                 statusNote = if (job.urgent) "⚡ Urgent (${parallelLanes}x parallel)" else "Uploading (${parallelLanes}x parallel)..."
             )
         }

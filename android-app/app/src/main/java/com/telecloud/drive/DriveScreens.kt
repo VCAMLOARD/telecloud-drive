@@ -385,26 +385,6 @@ fun DriveExplorerTab(
         }
     }
 
-    fun filterByPerson(personId: String?) {
-        activePersonId = personId
-        if (personId == null) {
-            reload(currentPath)
-            return
-        }
-        scope.launch {
-            loading = true
-            try {
-                val (ppl, files) = withContext(Dispatchers.IO) { api.getPeople(personId) }
-                peopleList = ppl
-                entries = files
-            } catch (e: Exception) {
-                onNotify(e.message ?: "Failed to filter by person")
-            } finally {
-                loading = false
-            }
-        }
-    }
-
     fun reload(path: String = currentPath) {
         activePersonId = null
         scope.launch {
@@ -424,6 +404,26 @@ fun DriveExplorerTab(
             } catch (e: Exception) {
                 if (e.message?.contains("401") == true) onUnauthorized()
                 onNotify(e.message ?: "Failed to load folder")
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    fun filterByPerson(personId: String?) {
+        activePersonId = personId
+        if (personId == null) {
+            reload(currentPath)
+            return
+        }
+        scope.launch {
+            loading = true
+            try {
+                val (ppl, files) = withContext(Dispatchers.IO) { api.getPeople(personId) }
+                peopleList = ppl
+                entries = files
+            } catch (e: Exception) {
+                onNotify(e.message ?: "Failed to filter by person")
             } finally {
                 loading = false
             }
