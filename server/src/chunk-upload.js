@@ -106,8 +106,8 @@ class ChunkUploadManager {
       uploadId: id,
       path: p,
       encrypt,
-      chunkSizeHint: 6 * 1024 * 1024,
-      maxParallelChunks: 3,
+      chunkSizeHint: 3 * 1024 * 1024,
+      maxParallelChunks: 6,
     };
   }
 

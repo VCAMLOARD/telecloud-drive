@@ -53,8 +53,8 @@ data class SearchIndexStatus(
 
 data class UploadInitInfo(
     val uploadId: String,
-    val chunkSizeHint: Int = 6 * 1024 * 1024,
-    val maxParallelChunks: Int = 3
+    val chunkSizeHint: Int = 3 * 1024 * 1024,
+    val maxParallelChunks: Int = 6
 )
 
 data class DriveEntry(

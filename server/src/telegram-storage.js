@@ -15,12 +15,12 @@ const INDEX_FILE_NAME = 'telecloud-indice.json';
 const LEGACY_INDEX_FILE_NAME = 'teledisco-indice.json';
 
 const CHUNK = 1024 * 1024; // 1 MiB download block (max for upload.GetFile)
-const PARALLEL_DL = 5; // 5 concurrent 1 MiB streams for smooth HD/4K video playback
-const CHUNK_LRU_MAX = 20; // Sliding 20 MiB read-ahead cache (fits safely inside 220M MemoryMax)
-const PREFETCH_AHEAD = 3; // Prefetch next 3 MiB ahead of active video range
+const PARALLEL_DL = 8; // 8 concurrent 1 MiB streams for smooth HD/4K video playback
+const CHUNK_LRU_MAX = 32; // Sliding 32 MiB read-ahead cache (fits safely inside 220M MemoryMax)
+const PREFETCH_AHEAD = 6; // Prefetch next 6 MiB ahead of active video range
 const UP_PARTE = 512 * 1024; // 512 KiB upload slice (Telegram max)
 const UP_GRANDE = 10 * 1024 * 1024;
-const UP_PARALELO = 8; // 8 concurrent 512 KiB upload slices (4 MiB in flight)
+const UP_PARALELO = 12; // 12 concurrent 512 KiB upload slices (6 MiB in flight)
 
 class TelegramStorage {
   constructor({ apiId, apiHash, session, log }) {
@@ -855,7 +855,9 @@ class TelegramStorage {
     const launch = () => {
       while (pending.length < PARALLEL_DL && next < offsets.length) {
         const o = offsets[next++];
-        pending.push({ o, p: this._getChunk(part, o, state) });
+        const p = this._getChunk(part, o, state);
+        p.catch(() => {}); // Prevent UnhandledPromiseRejection if stream aborts early
+        pending.push({ o, p });
       }
       if (next >= offsets.length && offsets.length > 0) {
         const lastOffset = offsets[offsets.length - 1];
@@ -863,15 +865,21 @@ class TelegramStorage {
       }
     };
     launch();
-    while (pending.length) {
-      const { o, p } = pending.shift();
-      const raw = await p;
-      const buf = this._decryptSlice(part, o, raw);
-      launch();
-      const s = Math.max(start - o, 0);
-      const e = Math.min(end - o + 1, buf.length);
-      if (s < e) yield buf.subarray(s, e);
-      if (buf.length < CHUNK) break;
+    try {
+      while (pending.length) {
+        const { o, p } = pending.shift();
+        const raw = await p;
+        const buf = this._decryptSlice(part, o, raw);
+        launch();
+        const s = Math.max(start - o, 0);
+        const e = Math.min(end - o + 1, buf.length);
+        if (s < e) yield buf.subarray(s, e);
+        if (buf.length < CHUNK) break;
+      }
+    } finally {
+      for (const item of pending) {
+        item.p.catch(() => {});
+      }
     }
   }
 

@@ -192,8 +192,9 @@ class ApiClient(private val prefs: AppPrefs) {
         authPost("/api/fs/delete-batch", JSONObject().put("paths", arr))
     }
 
-    fun setFileEncrypted(path: String, encrypt: Boolean) {
-        authPost("/api/fs/set-encrypted", JSONObject().put("path", path).put("encrypt", encrypt))
+    fun setFileEncrypted(path: String, encrypt: Boolean): String {
+        val o = authPost("/api/fs/set-encrypted", JSONObject().put("path", path).put("encrypt", encrypt))
+        return o.optString("message", if (encrypt) "Encrypted" else "Decrypted")
     }
 
     fun checkExists(dir: String, files: List<Pair<String, Long>>): Map<String, Boolean> {

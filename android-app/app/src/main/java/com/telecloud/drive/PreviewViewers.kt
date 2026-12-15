@@ -53,18 +53,31 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.io.File
 import java.io.FileOutputStream
 
@@ -171,34 +184,250 @@ fun ZeroDownloadViewerDialog(
     }
 }
 
+private class ParallelBlockPool(private val streamUrl: String) {
+    companion object {
+        const val BLOCK_SIZE = 1024L * 1024L // 1 MB per HTTP Range request
+        const val PREFETCH_BLOCKS = 5        // Active + 5 prefetch = 6 parallel Tailscale Funnel lanes
+        const val MAX_CACHED_BLOCKS = 12     // Cap RAM at ~12 MB
+    }
+
+    private val client = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private val executor = Executors.newFixedThreadPool(6)
+    private val cache = ConcurrentHashMap<Long, CompletableFuture<ByteArray>>()
+    private val released = AtomicBoolean(false)
+    @Volatile
+    var totalSize: Long = -1L
+
+    fun getBlock(blockIdx: Long): ByteArray {
+        val fut = ensureBlock(blockIdx)
+        return try {
+            fut.get()
+        } catch (e: Exception) {
+            cache.remove(blockIdx, fut)
+            val cause = e.cause ?: e
+            if (cause is IOException) throw cause
+            throw IOException(cause.message ?: "Stream chunk read failed", cause)
+        }
+    }
+
+    fun prefetchAhead(fromBlock: Long) {
+        if (released.get()) return
+        val maxKnownBlock = if (totalSize > 0) ((totalSize - 1) / BLOCK_SIZE) else Long.MAX_VALUE
+        for (i in 1..PREFETCH_BLOCKS) {
+            val target = fromBlock + i
+            if (target <= maxKnownBlock) ensureBlock(target)
+        }
+        if (cache.size > MAX_CACHED_BLOCKS) {
+            val cutoffLow = fromBlock - 2
+            val cutoffHigh = fromBlock + PREFETCH_BLOCKS + 2
+            for (k in cache.keys) {
+                if (k < cutoffLow || k > cutoffHigh) cache.remove(k)
+            }
+        }
+    }
+
+    private fun ensureBlock(blockIdx: Long): CompletableFuture<ByteArray> {
+        cache[blockIdx]?.let { return it }
+        val fresh = CompletableFuture<ByteArray>()
+        val prev = cache.putIfAbsent(blockIdx, fresh)
+        if (prev != null) return prev
+        if (released.get()) {
+            fresh.completeExceptionally(IOException("Stream released"))
+            return fresh
+        }
+        executor.execute {
+            if (released.get()) {
+                fresh.completeExceptionally(IOException("Stream released"))
+                return@execute
+            }
+            val start = blockIdx * BLOCK_SIZE
+            val knownTotal = totalSize
+            if (knownTotal >= 0 && start >= knownTotal) {
+                fresh.complete(ByteArray(0))
+                return@execute
+            }
+            val end = if (knownTotal > 0) minOf(knownTotal - 1, start + BLOCK_SIZE - 1) else (start + BLOCK_SIZE - 1)
+            var lastErr: Exception? = null
+            for (attempt in 1..3) {
+                try {
+                    val req = Request.Builder()
+                        .url(streamUrl)
+                        .header("Range", "bytes=$start-$end")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.code == 403) {
+                            throw IOException("Encrypted file: unlock Vault in Vault & 2FA tab first.")
+                        }
+                        if (resp.code == 416) {
+                            totalSize = parseTotalFromRange(resp.header("Content-Range")) ?: totalSize
+                            fresh.complete(ByteArray(0))
+                            return@execute
+                        }
+                        if (!resp.isSuccessful) {
+                            throw IOException("HTTP ${resp.code} reading stream chunk")
+                        }
+                        parseTotalFromRange(resp.header("Content-Range"))?.let { totalSize = it }
+                        if (totalSize < 0 && resp.code == 200) {
+                            val cl = resp.header("Content-Length")?.toLongOrNull()
+                            if (cl != null && cl > 0) totalSize = cl
+                        }
+                        val bytes = resp.body?.bytes() ?: ByteArray(0)
+                        fresh.complete(bytes)
+                        return@execute
+                    }
+                } catch (e: IOException) {
+                    lastErr = e
+                    if (e.message?.contains("Encrypted file", ignoreCase = true) == true) break
+                    if (attempt < 3 && !released.get()) Thread.sleep(250L * attempt)
+                } catch (e: Exception) {
+                    lastErr = e
+                    break
+                }
+            }
+            cache.remove(blockIdx, fresh)
+            fresh.completeExceptionally(lastErr ?: IOException("Stream read failed"))
+        }
+        return fresh
+    }
+
+    private fun parseTotalFromRange(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val slash = header.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= header.length) return null
+        return header.substring(slash + 1).trim().toLongOrNull()
+    }
+
+    fun release() {
+        if (released.compareAndSet(false, true)) {
+            cache.clear()
+            executor.shutdownNow()
+            client.connectionPool.evictAll()
+        }
+    }
+}
+
+@UnstableApi
+private class ParallelRangeDataSource(private val pool: ParallelBlockPool) : BaseDataSource(true) {
+    private var currentUri: Uri? = null
+    private var readPos: Long = 0L
+    private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        currentUri = dataSpec.uri
+        readPos = dataSpec.position
+        val firstBlockIdx = readPos / ParallelBlockPool.BLOCK_SIZE
+        val firstBlock = pool.getBlock(firstBlockIdx)
+        val knownTotal = pool.totalSize
+        val available = if (knownTotal >= 0) {
+            maxOf(0L, knownTotal - readPos)
+        } else {
+            firstBlock.size.toLong()
+        }
+        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+            if (knownTotal >= 0) minOf(dataSpec.length, available) else dataSpec.length
+        } else {
+            if (knownTotal >= 0) available else C.LENGTH_UNSET.toLong()
+        }
+        if (bytesRemaining == C.LENGTH_UNSET.toLong() || bytesRemaining > ParallelBlockPool.BLOCK_SIZE) {
+            pool.prefetchAhead(firstBlockIdx)
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        val knownTotal = pool.totalSize
+        if (knownTotal >= 0 && readPos >= knownTotal) return C.RESULT_END_OF_INPUT
+
+        val blockIdx = readPos / ParallelBlockPool.BLOCK_SIZE
+        val blockOffset = (readPos % ParallelBlockPool.BLOCK_SIZE).toInt()
+        val block = pool.getBlock(blockIdx)
+        if (blockOffset >= block.size) return C.RESULT_END_OF_INPUT
+
+        val maxByRemaining = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length else minOf(length.toLong(), bytesRemaining).toInt()
+        val toCopy = minOf(maxByRemaining, block.size - blockOffset)
+        if (toCopy <= 0) return C.RESULT_END_OF_INPUT
+
+        System.arraycopy(block, blockOffset, buffer, offset, toCopy)
+        readPos += toCopy
+        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+            bytesRemaining -= toCopy
+        }
+        if (bytesRemaining == C.LENGTH_UNSET.toLong() || bytesRemaining > ParallelBlockPool.BLOCK_SIZE) {
+            pool.prefetchAhead(readPos / ParallelBlockPool.BLOCK_SIZE)
+        }
+        bytesTransferred(toCopy)
+        return toCopy
+    }
+
+    override fun getUri(): Uri? = currentUri
+
+    override fun close() {
+        currentUri = null
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 private fun ExoStreamPlayer(streamUrl: String) {
     val context = LocalContext.current
+    var playerError by remember(streamUrl) { mutableStateOf<String?>(null) }
+    val blockPool = remember(streamUrl) { ParallelBlockPool(streamUrl) }
     val exoPlayer = remember(streamUrl) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(60_000, 120_000, 2_500, 5_000)
+            .setBufferDurationsMs(15_000, 60_000, 1_500, 2_000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(20_000)
-            .setReadTimeoutMs(30_000)
-            .setAllowCrossProtocolRedirects(true)
-        val mediaSourceFactory = ProgressiveMediaSource.Factory(httpFactory)
+        val parallelFactory = DataSource.Factory { ParallelRangeDataSource(blockPool) }
+        val mediaSourceFactory = ProgressiveMediaSource.Factory(parallelFactory)
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
+                addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        val rootMsg = generateSequence<Throwable>(error) { it.cause }
+                            .mapNotNull { it.message }
+                            .firstOrNull { it.contains("Encrypted file", ignoreCase = true) || it.contains("HTTP 403") }
+                        playerError = rootMsg ?: (error.message ?: "Playback error")
+                    }
+                })
                 setMediaItem(MediaItem.fromUri(streamUrl))
                 prepare()
                 playWhenReady = true
             }
     }
-    DisposableEffect(exoPlayer) {
-        onDispose { exoPlayer.release() }
+    DisposableEffect(exoPlayer, blockPool) {
+        onDispose {
+            exoPlayer.release()
+            blockPool.release()
+        }
     }
     Column(modifier = Modifier.fillMaxSize()) {
+        playerError?.let { err ->
+            Text(
+                text = err,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
         AndroidView(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             factory = { ctx ->

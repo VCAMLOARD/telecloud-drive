@@ -683,8 +683,8 @@ async function processUploadQueue() {
   $('pauseUploadBtn').textContent = '⏸️ Pause';
   box.classList.remove('hidden');
 
-  const CHUNK_SIZE = 6 * 1024 * 1024;
-  const PARALLEL_LANES = 2;
+  const CHUNK_SIZE = 3 * 1024 * 1024;
+  const PARALLEL_LANES = 4;
   while (uploadQueue.length && !uploadHalted) {
     const job = uploadQueue.shift();
     const { file, targetPath, urgent, encrypt } = job;
@@ -694,7 +694,7 @@ async function processUploadQueue() {
       queueMeta.textContent = `Remaining in queue: ${uploadQueue.length}`;
       pct.textContent = '0%';
       fill.style.width = '0%';
-      speedEl.textContent = '↑ starting (2x parallel)...';
+      speedEl.textContent = '↑ starting (4x parallel)...';
 
       const thumbPromise = generateThumbnailBlobFromFile(file).catch(() => null);
       const init = await api('/api/upload/init', {
@@ -779,8 +779,9 @@ async function processUploadQueue() {
         }
       };
 
+      const usedLanes = Math.min(init.maxParallelChunks || PARALLEL_LANES, Math.max(1, offsets.length));
       await Promise.all(
-        Array.from({ length: Math.min(PARALLEL_LANES, Math.max(1, offsets.length)) }, (_, i) => runLane(i)),
+        Array.from({ length: usedLanes }, (_, i) => runLane(i)),
       );
 
       if (uploadHalted) {
@@ -1261,15 +1262,24 @@ $('vaultUnlockBtn').onclick = async () => {
       for (const m of res.methods || []) {
         const o = document.createElement('option');
         o.value = m;
-        o.textContent = m === 'totp' ? 'Authenticator App' : m === 'telegram' ? 'Mobile / Telegram OTP' : 'Email OTP';
+        o.textContent = m === 'totp' ? 'Authenticator App' : m === 'telegram' ? 'Telegram OTP (No Carrier SMS)' : 'Email OTP';
         sel.appendChild(o);
       }
-      const toggleSend = () => {
+      const toggleSend = async (autoSend = false) => {
         const m = sel.value;
         $('sendUnlockOtpBtn').classList.toggle('hidden', m !== 'telegram' && m !== 'email');
+        if (autoSend && (m === 'telegram' || m === 'email')) {
+          try {
+            const r = await api('/api/vault/recovery/send-otp', {
+              method: 'POST',
+              json: { method: m, purpose: 'unlock' },
+            });
+            toast(`2FA OTP sent to ${r.sentTo} (check Telegram Saved Messages/DM)`);
+          } catch (e) { toast(e.message, 4500); }
+        }
       };
-      sel.onchange = toggleSend;
-      toggleSend();
+      sel.onchange = () => toggleSend(true);
+      await toggleSend(true);
       $('vaultUnlock2faBox').classList.remove('hidden');
       toast('Enter your 2FA verification code to finish unlocking Vault');
       return;

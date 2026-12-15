@@ -588,7 +588,8 @@ object TransferManager {
         prefs: AppPrefs,
         api: ApiClient,
         db: SyncLedgerDb,
-        job: UploadJob
+        job: UploadJob,
+        sessionRestartAttempt: Int = 0
     ) {
         while (!haltedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
             _state.value = _state.value.copy(
@@ -606,7 +607,8 @@ object TransferManager {
         val uploadId = initInfo.uploadId
         currentUploadId = uploadId
         val chunkSize = initInfo.chunkSizeHint
-        val parallelLanes = if (isUnmeteredNetwork(context)) initInfo.maxParallelChunks.coerceIn(2, 3) else 2
+        val parallelLanes = if (isUnmeteredNetwork(context)) initInfo.maxParallelChunks.coerceIn(4, 6) else 4
+        val sessionLostFlag = AtomicBoolean(false)
 
         var stream: InputStream? = null
         val streamMutex = Any()
@@ -679,16 +681,16 @@ object TransferManager {
         try {
             val laneCount = if (knownSize != null && knownSize <= chunkSize) 1 else parallelLanes
             coroutineScope {
-                val workers = (0 until laneCount).map { laneId ->
+                    val workers = (0 until laneCount).map { laneId ->
                     async(Dispatchers.IO) {
-                        while (!haltedFlag) {
-                            while (pausedFlag && !haltedFlag) {
+                        while (!haltedFlag && !sessionLostFlag.get()) {
+                            while (pausedFlag && !haltedFlag && !sessionLostFlag.get()) {
                                 _state.value = _state.value.copy(paused = true, statusNote = "Paused", upSpeedBps = 0L)
                                 delay(250)
                             }
-                            if (haltedFlag) break
+                            if (haltedFlag || sessionLostFlag.get()) break
 
-                            while (!haltedFlag && !pausedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
+                            while (!haltedFlag && !pausedFlag && !sessionLostFlag.get() && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
                                 _state.value = _state.value.copy(
                                     waitingForWifi = true,
                                     statusNote = "Waiting for Wi-Fi — tap 'Use Mobile Data' to upload now",
@@ -697,14 +699,14 @@ object TransferManager {
                                 delay(1500)
                             }
                             _state.value = _state.value.copy(waitingForWifi = false)
-                            if (haltedFlag || pausedFlag) continue
+                            if (haltedFlag || pausedFlag || sessionLostFlag.get()) continue
 
                             val nextChunk = readNextChunk() ?: break
                             val (chunkOffset, data) = nextChunk
                             var retries = 0
-                            while (!haltedFlag) {
-                                while (pausedFlag && !haltedFlag) delay(250)
-                                if (haltedFlag) break
+                            while (!haltedFlag && !sessionLostFlag.get()) {
+                                while (pausedFlag && !haltedFlag && !sessionLostFlag.get()) delay(250)
+                                if (haltedFlag || sessionLostFlag.get()) break
                                 var myCall: Call? = null
                                 try {
                                     laneInFlight[laneId] = 0
@@ -731,23 +733,39 @@ object TransferManager {
                                     myCall?.let { activeCalls.remove(it) }
                                     laneInFlight.remove(laneId)
                                     if (haltedFlag) break
+                                    if (e.message?.contains("not found", ignoreCase = true) == true || e.message?.contains("expired", ignoreCase = true) == true) {
+                                        sessionLostFlag.set(true)
+                                        break
+                                    }
                                     if (pausedFlag) {
                                         while (pausedFlag && !haltedFlag) delay(250)
                                         continue
                                     }
                                     retries++
-                                    if (retries > 6) throw e
+                                    if (retries > 12) throw e
                                     _state.value = _state.value.copy(
-                                        statusNote = "Retrying chunk ($retries/6)...",
+                                        statusNote = "Retrying chunk ($retries/12)...",
                                         upSpeedBps = 0L
                                     )
-                                    delay(1200L * retries)
+                                    delay(minOf(6000L, 900L * retries))
                                 }
                             }
                         }
                     }
                 }
                 workers.awaitAll()
+            }
+
+            if (sessionLostFlag.get() && !haltedFlag) {
+                try { stream?.close() } catch (_: Exception) {}
+                stream = null
+                if (sessionRestartAttempt < 2) {
+                    _state.value = _state.value.copy(statusNote = "Reconnecting upload session...", doneBytes = 0L, upSpeedBps = 0L)
+                    delay(1500)
+                    executeResumableUpload(context, prefs, api, db, job, sessionRestartAttempt + 1)
+                    return
+                }
+                throw IllegalStateException("Upload session interrupted; please retry.")
             }
 
             if (haltedFlag) {

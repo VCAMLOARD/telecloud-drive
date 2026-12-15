@@ -1079,8 +1079,8 @@ fun DriveExplorerTab(
                                 scope.launch {
                                     try {
                                         onNotify(if (wantEnc) "Encrypting ${entry.name}..." else "Decrypting ${entry.name}...")
-                                        withContext(Dispatchers.IO) { api.setFileEncrypted(entry.path, wantEnc) }
-                                        onNotify("${entry.name} is now ${if (wantEnc) "encrypted 🔒" else "unencrypted"}")
+                                        val msg = withContext(Dispatchers.IO) { api.setFileEncrypted(entry.path, wantEnc) }
+                                        onNotify(msg)
                                         reload(currentPath)
                                     } catch (e: Exception) { onNotify(e.message ?: "Operation failed") }
                                 }

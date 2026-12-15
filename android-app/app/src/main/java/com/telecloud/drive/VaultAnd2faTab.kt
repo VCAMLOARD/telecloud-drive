@@ -87,6 +87,7 @@ fun VaultAnd2faTab(
     var pending2faMethods by remember { mutableStateOf<List<String>>(emptyList()) }
     var selected2faMethod by remember { mutableStateOf("") }
     var twoFactorCode by remember { mutableStateOf("") }
+    var otpDeliveryHint by remember { mutableStateOf("") }
 
     var generatedRecoveryKey by remember { mutableStateOf<String?>(null) }
 
@@ -172,25 +173,51 @@ fun VaultAnd2faTab(
                                 pending2faMethods.forEach { m ->
                                     val lbl = when (m) {
                                         "totp" -> "Authenticator"
-                                        "telegram" -> "Mobile / TG"
+                                        "telegram" -> "Telegram OTP"
                                         else -> "Email OTP"
                                     }
                                     FilterChip(
                                         selected = selected2faMethod == m,
-                                        onClick = { selected2faMethod = m },
+                                        onClick = {
+                                            selected2faMethod = m
+                                            otpDeliveryHint = ""
+                                            if (m == "telegram" || m == "email") {
+                                                scope.launch {
+                                                    try {
+                                                        val dest = withContext(Dispatchers.IO) { api.sendVaultRecoveryOtp(m, "unlock") }
+                                                        val hint = "OTP sent to $dest (inside Telegram Saved Messages/DM, not carrier SMS)"
+                                                        otpDeliveryHint = hint
+                                                        onNotify(hint)
+                                                    } catch (e: Exception) {
+                                                        otpDeliveryHint = e.message ?: "Failed to send OTP"
+                                                        onNotify(otpDeliveryHint)
+                                                    }
+                                                }
+                                            }
+                                        },
                                         label = { Text(lbl) }
                                     )
                                 }
                             }
                             if (selected2faMethod == "telegram" || selected2faMethod == "email") {
+                                Text(
+                                    "TeleCloud sends Telegram OTPs inside the Telegram app (Saved Messages / DM), not carrier SMS.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF94A3B8)
+                                )
+                                if (otpDeliveryHint.isNotBlank()) {
+                                    Text(otpDeliveryHint, style = MaterialTheme.typography.bodySmall, color = Color(0xFF86EFAC))
+                                }
                                 OutlinedButton(onClick = {
                                     scope.launch {
                                         try {
                                             val dest = withContext(Dispatchers.IO) { api.sendVaultRecoveryOtp(selected2faMethod, "unlock") }
-                                            onNotify("2FA code sent to $dest")
+                                            val hint = "2FA code sent to $dest (check Telegram Saved Messages/DM)"
+                                            otpDeliveryHint = hint
+                                            onNotify(hint)
                                         } catch (e: Exception) { onNotify(e.message ?: "Failed") }
                                     }
-                                }) { Text("Send 6-Digit 2FA OTP") }
+                                }) { Text("Resend 6-Digit 2FA OTP") }
                             }
                             OutlinedTextField(
                                 value = twoFactorCode,
@@ -230,10 +257,22 @@ fun VaultAnd2faTab(
                                             if (selected2faMethod !in res.methods) {
                                                 selected2faMethod = res.methods.firstOrNull() ?: "totp"
                                             }
-                                            onNotify("Enter your 2FA code to finish unlocking")
+                                            if (selected2faMethod == "telegram" || selected2faMethod == "email") {
+                                                try {
+                                                    val dest = withContext(Dispatchers.IO) { api.sendVaultRecoveryOtp(selected2faMethod, "unlock") }
+                                                    val hint = "2FA OTP sent to $dest (check Telegram Saved Messages/DM)"
+                                                    otpDeliveryHint = hint
+                                                    onNotify(hint)
+                                                } catch (e: Exception) {
+                                                    onNotify(e.message ?: "Enter your 2FA code to finish unlocking")
+                                                }
+                                            } else {
+                                                onNotify("Enter your 2FA code to finish unlocking (or tap Telegram OTP / Email OTP)")
+                                            }
                                         } else {
                                             vaultPass = ""
                                             twoFactorCode = ""
+                                            otpDeliveryHint = ""
                                             pending2faMethods = emptyList()
                                             onNotify("Vault unlocked!")
                                             loadStatus()
@@ -400,16 +439,21 @@ fun VaultAnd2faTab(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.PhoneAndroid, contentDescription = null, tint = Color(0xFF38BDF8))
                     Spacer(Modifier.width(8.dp))
-                    Text("Mobile Number & Telegram OTP", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Telegram OTP (No Carrier SMS)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
                 val st = status
                 val unlocked = st?.vaultUnlocked == true
                 val linkedPhone = st?.tgPhone?.ifBlank { "not linked yet" } ?: "..."
                 Text("Linked Telegram Mobile: $linkedPhone", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                Text(
+                    "OTPs arrive inside Telegram DM / Saved Messages (no cellular SMS gateway). Self Saved Messages have no alert popup; enter a secondary @username for instant DM alerts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF94A3B8)
+                )
                 OutlinedTextField(
                     value = tgTargetInput,
                     onValueChange = { tgTargetInput = it },
-                    label = { Text("Phone (+country code) or @username (blank = Saved Messages)") },
+                    label = { Text("@username, Telegram phone, or blank = Saved Messages") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -418,11 +462,11 @@ fun VaultAnd2faTab(
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { api.setVaultTelegramOtp(true, tgTargetInput) }
-                                onNotify("Mobile / Telegram OTP enabled!")
+                                onNotify("Telegram OTP enabled!")
                                 loadStatus()
                             } catch (e: Exception) { onNotify(e.message ?: "Failed") }
                         }
-                    }) { Text(if (st?.telegramOtpEnabled == true) "Update & Save" else "Enable Mobile/TG OTP") }
+                    }) { Text(if (st?.telegramOtpEnabled == true) "Update & Save" else "Enable Telegram OTP") }
                     if (st?.telegramOtpEnabled == true) {
                         OutlinedButton(onClick = {
                             scope.launch {

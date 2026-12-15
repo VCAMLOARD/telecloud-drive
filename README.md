@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.0)
+# TeleCloud Drive (v1.5.1)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,12 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.0
+## What's New in v1.5.1
+- **6-Lane Parallel ExoPlayer Streaming (`ParallelRangeDataSource`) & Faster Multi-Lane Uploads**: Overcomes single-TCP relay bottlenecks with 6 parallel `1 MB` Range prefetch workers + `12 MB` LRU block pool on Android video playback (`15s–60s` fast-start `DefaultLoadControl`), `4–6` parallel `3 MB` client upload lanes, `12x` Telegram upload concurrency (`6 MiB` in flight), and `8x` parallel Telegram download slices (`32 MiB` server LRU cache).
+- **Reliable Background Android Uploads & Graceful Crash Guard**: Acquires `PARTIAL_WAKE_LOCK` + `WifiLock` during active transfers (`START_STICKY`), auto-recovers expired/restarted chunk sessions (`404`) mid-transfer, and prevents unawaited parallel Telegram stream rejections from terminating the Node server.
+- **Non-Blocking Async Encrypt / Decrypt (`> 15 MB`) & Clear Vault Unlock 2FA Feedback**: Converts large files (`> 15 MB`) asynchronously on `/api/fs/set-encrypted` so reverse-proxy timeouts never occur, surfaces locked-Vault `403` messages in the player, and auto-sends + clearly labels **Telegram OTP (No Carrier SMS — delivered in Telegram Saved Messages / DM)**.
+
+## Highlights from v1.5.0
 - **Gemini AI Master On/Off Switch + Per-File "Ask Gemini" + Smart AI Search**: Toggle Gemini AI access ON or OFF anytime while keeping your saved API key. When ON, ask `gemini-4-hydrogen` about any specific document/image/media file (`POST /api/ai/file/ask`) or enable `✨ AI Search` (`?ai=1`).
 - **Laptop & Desktop Highlight Video Clip Creator (Web Console)**: Render `1280x720` highlight clips directly in your laptop's Chrome/Edge browser (`<canvas>` + `AudioContext` + `MediaRecorder`) with zero Oracle VM load, upload straight to TeleCloud, and optionally download locally.
 - **Music & Lyrics Studio for Highlight Clips (Phone, Laptop & Cloud GPU)**:

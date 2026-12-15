@@ -148,7 +148,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.0',
+      version: '1.5.1',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -913,18 +913,29 @@ async function handleApi(req, res, u) {
       mime: node.mime,
       encrypt: wantEncrypt,
     });
-    try {
-      if ((node.size || 0) > 0) {
-        for await (const buf of storage.readFileRange(node, 0, node.size - 1)) {
-          if (buf && buf.length) await uploads.writeBuffer(initRes.uploadId, buf, null);
+    const runReencode = async () => {
+      try {
+        if ((node.size || 0) > 0) {
+          for await (const buf of storage.readFileRange(node, 0, node.size - 1)) {
+            if (buf && buf.length) await uploads.writeBuffer(initRes.uploadId, buf, null);
+          }
         }
+        return await uploads.complete(initRes.uploadId);
+      } catch (e) {
+        await uploads.abort(initRes.uploadId).catch(() => {});
+        throw e;
       }
-      const updated = await uploads.complete(initRes.uploadId);
-      return sendJson(res, 200, { ok: true, entry: formatEntry(updated) });
-    } catch (e) {
-      await uploads.abort(initRes.uploadId).catch(() => {});
-      throw e;
+    };
+    if ((node.size || 0) > 15 * 1024 * 1024) {
+      runReencode().catch((e) => log(`Background set-encrypted failed for ${node.path}:`, e.message));
+      return sendJson(res, 200, {
+        ok: true,
+        async: true,
+        message: `${wantEncrypt ? 'Encrypting' : 'Decrypting'} ${baseOf(node.path)} in background — refresh Drive in a minute.`,
+      });
     }
+    const updated = await runReencode();
+    return sendJson(res, 200, { ok: true, entry: formatEntry(updated, ws, originOf(req)) });
   }
 
   if (req.method === 'POST' && pathname === '/api/fs/exists') {
@@ -1152,9 +1163,17 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.1 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 }
+
+process.on('unhandledRejection', (err) => {
+  log('Unhandled async warning:', err?.message || err);
+});
+
+process.on('uncaughtException', (err) => {
+  log('Uncaught exception warning:', err?.message || err);
+});
 
 boot().catch((e) => {
   console.error('Fatal boot error:', e);
