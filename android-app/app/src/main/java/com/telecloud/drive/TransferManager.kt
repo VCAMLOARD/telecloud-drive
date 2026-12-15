@@ -497,13 +497,31 @@ object TransferManager {
         }
     }
 
-    private fun isUnmeteredNetwork(context: Context): Boolean {
+    private fun isWifiOrUnmeteredNetwork(context: Context): Boolean {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val net = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(net) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+            if (
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            ) return true
+            // When VPN (e.g. Tailscale) is active over Wi-Fi, activeNetwork is VPN and often omits Wi-Fi/NOT_METERED flags.
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                @Suppress("DEPRECATION")
+                val hasWifiUnderlying = cm.allNetworks.any { n ->
+                    val c = cm.getNetworkCapabilities(n)
+                    c != null &&
+                        c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                }
+                if (hasWifiUnderlying) return true
+            }
+            false
         } catch (_: Exception) {
             true
         }
@@ -609,7 +627,7 @@ object TransferManager {
         job: UploadJob,
         sessionRestartAttempt: Int = 0
     ) {
-        while (!haltedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
+        while (!haltedFlag && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isWifiOrUnmeteredNetwork(context)) {
             _state.value = _state.value.copy(
                 waitingForWifi = true,
                 statusNote = "Waiting for Wi-Fi — tap 'Use Mobile Data' to upload now",
@@ -625,7 +643,7 @@ object TransferManager {
         val uploadId = initInfo.uploadId
         currentUploadId = uploadId
         val chunkSize = initInfo.chunkSizeHint
-        val parallelLanes = if (isUnmeteredNetwork(context)) initInfo.maxParallelChunks.coerceIn(4, 6) else 4
+        val parallelLanes = if (isWifiOrUnmeteredNetwork(context)) initInfo.maxParallelChunks.coerceIn(4, 6) else 4
         val sessionLostFlag = AtomicBoolean(false)
 
         var stream: InputStream? = null
@@ -672,6 +690,13 @@ object TransferManager {
             )
         }
 
+        fun hasMoreToRead(): Boolean {
+            synchronized(streamMutex) {
+                if (streamEof || haltedFlag) return false
+                return knownSize == null || nextReadOffset < knownSize
+            }
+        }
+
         fun readNextChunk(): Pair<Long, ByteArray>? {
             synchronized(streamMutex) {
                 if (streamEof || haltedFlag) return null
@@ -706,9 +731,9 @@ object TransferManager {
                                 _state.value = _state.value.copy(paused = true, statusNote = "Paused", upSpeedBps = 0L)
                                 delay(250)
                             }
-                            if (haltedFlag || sessionLostFlag.get()) break
+                            if (haltedFlag || sessionLostFlag.get() || !hasMoreToRead()) break
 
-                            while (!haltedFlag && !pausedFlag && !sessionLostFlag.get() && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isUnmeteredNetwork(context)) {
+                            while (!haltedFlag && !pausedFlag && !sessionLostFlag.get() && hasMoreToRead() && !job.allowMobileData && !forceMobileOverride && prefs.wifiOnly && !isWifiOrUnmeteredNetwork(context)) {
                                 _state.value = _state.value.copy(
                                     waitingForWifi = true,
                                     statusNote = "Waiting for Wi-Fi — tap 'Use Mobile Data' to upload now",
@@ -718,6 +743,7 @@ object TransferManager {
                             }
                             _state.value = _state.value.copy(waitingForWifi = false)
                             if (haltedFlag || pausedFlag || sessionLostFlag.get()) continue
+                            if (!hasMoreToRead()) break
 
                             val nextChunk = readNextChunk() ?: break
                             val (chunkOffset, data) = nextChunk

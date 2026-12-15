@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.4)
+# TeleCloud Drive (v1.5.5)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,10 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.4
+## What's New in v1.5.5
+- **Fixed False "Waiting for Wi-Fi" at 100% / Metered Wi-Fi / VPN (`TransferManager.kt`)**: Detects `TRANSPORT_WIFI` / `TRANSPORT_ETHERNET` directly (including underlying Wi-Fi networks when VPN/Tailscale or hotspot metered flags are active), and checks `hasMoreToRead()` before the Wi-Fi gate so completed `100%` uploads always call `completeUpload` immediately instead of hanging at `100%`.
+
+## Highlights from v1.5.4
 - **Fast-Start + `48 MB` Disk-Backed Sliding Stream Cache (`PreviewViewers.kt`)**: Keeps fast `~3.5s` playback start while continuously banking up to `48 MB` ahead onto temporary app cache (`preview_stream_*.bin`, auto-deleted on player close) with only `~12 MB` hot RAM — surviving fluctuating mobile signal drops and high-bitrate scene bursts smoothly.
 
 ## Highlights from v1.5.3
