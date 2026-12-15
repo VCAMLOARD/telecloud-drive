@@ -369,64 +369,66 @@ private class ParallelBlockPool(
             return fresh
         }
         val rank = if (urgent) (-1_000_000L + blockIdx) else priority
-        executor.execute(PrioritizedTask(rank) {
-            if (released.get()) {
-                fresh.completeExceptionally(IOException("Stream released"))
-                return@execute
-            }
-            readFromDisk(blockIdx)?.let { hit ->
-                fresh.complete(hit)
-                return@execute
-            }
-            val start = blockIdx * BLOCK_SIZE
-            val knownTotal = totalSize
-            if (knownTotal >= 0 && start >= knownTotal) {
-                fresh.complete(ByteArray(0))
-                return@execute
-            }
-            val end = if (knownTotal > 0) minOf(knownTotal - 1, start + BLOCK_SIZE - 1) else (start + BLOCK_SIZE - 1)
-            var lastErr: Exception? = null
-            for (attempt in 1..4) {
-                try {
-                    val req = Request.Builder()
-                        .url(streamUrl)
-                        .header("Range", "bytes=$start-$end")
-                        .build()
-                    client.newCall(req).execute().use { resp ->
-                        if (resp.code == 403) {
-                            throw IOException("Encrypted file: unlock Vault in Vault & 2FA tab first.")
-                        }
-                        if (resp.code == 416) {
-                            totalSize = parseTotalFromRange(resp.header("Content-Range")) ?: totalSize
-                            fresh.complete(ByteArray(0))
-                            return@execute
-                        }
-                        if (!resp.isSuccessful) {
-                            throw IOException("HTTP ${resp.code} reading stream chunk")
-                        }
-                        parseTotalFromRange(resp.header("Content-Range"))?.let { totalSize = it }
-                        if (totalSize < 0 && resp.code == 200) {
-                            val cl = resp.header("Content-Length")?.toLongOrNull()
-                            if (cl != null && cl > 0) totalSize = cl
-                        }
-                        val bytes = resp.body?.bytes() ?: ByteArray(0)
-                        writeToDisk(blockIdx, bytes)
-                        fresh.complete(bytes)
-                        return@execute
-                    }
-                } catch (e: IOException) {
-                    lastErr = e
-                    if (e.message?.contains("Encrypted file", ignoreCase = true) == true) break
-                    if (attempt < 4 && !released.get()) Thread.sleep(300L * attempt)
-                } catch (e: Exception) {
-                    lastErr = e
-                    break
-                }
-            }
-            cache.remove(blockIdx, fresh)
-            fresh.completeExceptionally(lastErr ?: IOException("Stream read failed"))
-        })
+        executor.execute(PrioritizedTask(rank) { fetchBlock(blockIdx, fresh) })
         return fresh
+    }
+
+    private fun fetchBlock(blockIdx: Long, fresh: CompletableFuture<ByteArray>) {
+        if (released.get()) {
+            fresh.completeExceptionally(IOException("Stream released"))
+            return
+        }
+        readFromDisk(blockIdx)?.let { hit ->
+            fresh.complete(hit)
+            return
+        }
+        val start = blockIdx * BLOCK_SIZE
+        val knownTotal = totalSize
+        if (knownTotal >= 0 && start >= knownTotal) {
+            fresh.complete(ByteArray(0))
+            return
+        }
+        val end = if (knownTotal > 0) minOf(knownTotal - 1, start + BLOCK_SIZE - 1) else (start + BLOCK_SIZE - 1)
+        var lastErr: Exception? = null
+        for (attempt in 1..4) {
+            try {
+                val req = Request.Builder()
+                    .url(streamUrl)
+                    .header("Range", "bytes=$start-$end")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 403) {
+                        throw IOException("Encrypted file: unlock Vault in Vault & 2FA tab first.")
+                    }
+                    if (resp.code == 416) {
+                        totalSize = parseTotalFromRange(resp.header("Content-Range")) ?: totalSize
+                        fresh.complete(ByteArray(0))
+                        return
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code} reading stream chunk")
+                    }
+                    parseTotalFromRange(resp.header("Content-Range"))?.let { totalSize = it }
+                    if (totalSize < 0 && resp.code == 200) {
+                        val cl = resp.header("Content-Length")?.toLongOrNull()
+                        if (cl != null && cl > 0) totalSize = cl
+                    }
+                    val bytes = resp.body?.bytes() ?: ByteArray(0)
+                    writeToDisk(blockIdx, bytes)
+                    fresh.complete(bytes)
+                    return
+                }
+            } catch (e: IOException) {
+                lastErr = e
+                if (e.message?.contains("Encrypted file", ignoreCase = true) == true) break
+                if (attempt < 4 && !released.get()) Thread.sleep(300L * attempt)
+            } catch (e: Exception) {
+                lastErr = e
+                break
+            }
+        }
+        cache.remove(blockIdx, fresh)
+        fresh.completeExceptionally(lastErr ?: IOException("Stream read failed"))
     }
 
     private fun parseTotalFromRange(header: String?): Long? {
