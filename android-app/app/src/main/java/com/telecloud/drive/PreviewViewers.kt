@@ -95,6 +95,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 
 fun getTempCacheBytes(context: Context): Long {
     return try {
@@ -254,11 +255,14 @@ fun ZeroDownloadViewerDialog(
     }
 }
 
-private class ParallelBlockPool(private val streamUrl: String) {
+private class ParallelBlockPool(
+    private val streamUrl: String,
+    cacheDir: File
+) {
     companion object {
         const val BLOCK_SIZE = 1024L * 1024L // 1 MB per HTTP Range request
-        const val PREFETCH_BLOCKS = 16       // Fetch up to 16 MB ahead across 8 independent HTTP/1.1 connections
-        const val MAX_CACHED_BLOCKS = 28     // Cap RAM at ~28 MB
+        const val PREFETCH_BLOCKS = 48       // Bank up to 48 MB ahead on temp disk during 5G surges
+        const val MAX_RAM_BLOCKS = 12        // Keep active hot RAM cache tiny (~12 MB)
     }
 
     private val client = OkHttpClient.Builder()
@@ -271,6 +275,10 @@ private class ParallelBlockPool(private val streamUrl: String) {
 
     private val executor = Executors.newFixedThreadPool(8)
     private val cache = ConcurrentHashMap<Long, CompletableFuture<ByteArray>>()
+    private val diskBlocks = ConcurrentHashMap<Long, Int>()
+    private val diskFile = File(cacheDir, "preview_stream_${System.currentTimeMillis()}.bin")
+    private val diskLock = Any()
+    private var raf: RandomAccessFile? = try { RandomAccessFile(diskFile, "rw") } catch (_: Exception) { null }
     private val released = AtomicBoolean(false)
     @Volatile
     var totalSize: Long = -1L
@@ -292,19 +300,55 @@ private class ParallelBlockPool(private val streamUrl: String) {
         val maxKnownBlock = if (totalSize > 0) ((totalSize - 1) / BLOCK_SIZE) else Long.MAX_VALUE
         for (i in 1..PREFETCH_BLOCKS) {
             val target = fromBlock + i
-            if (target <= maxKnownBlock) ensureBlock(target)
-        }
-        if (cache.size > MAX_CACHED_BLOCKS) {
-            val cutoffLow = fromBlock - 2
-            val cutoffHigh = fromBlock + PREFETCH_BLOCKS + 2
-            for (k in cache.keys) {
-                if (k < cutoffLow || k > cutoffHigh) cache.remove(k)
+            if (target <= maxKnownBlock && !diskBlocks.containsKey(target)) {
+                ensureBlock(target)
             }
+        }
+        if (cache.size > MAX_RAM_BLOCKS) {
+            val cutoffLow = fromBlock - 1
+            val cutoffHigh = fromBlock + 10
+            for (k in cache.keys) {
+                if ((k < cutoffLow || k > cutoffHigh) && cache[k]?.isDone == true) {
+                    cache.remove(k)
+                }
+            }
+        }
+    }
+
+    private fun readFromDisk(blockIdx: Long): ByteArray? {
+        val len = diskBlocks[blockIdx] ?: return null
+        if (len <= 0) return ByteArray(0)
+        return synchronized(diskLock) {
+            val r = raf ?: return@synchronized null
+            try {
+                val buf = ByteArray(len)
+                r.seek(blockIdx * BLOCK_SIZE)
+                r.readFully(buf)
+                buf
+            } catch (_: Exception) {
+                diskBlocks.remove(blockIdx)
+                null
+            }
+        }
+    }
+
+    private fun writeToDisk(blockIdx: Long, bytes: ByteArray) {
+        if (released.get()) return
+        synchronized(diskLock) {
+            val r = raf ?: return@synchronized
+            try {
+                r.seek(blockIdx * BLOCK_SIZE)
+                r.write(bytes)
+                diskBlocks[blockIdx] = bytes.size
+            } catch (_: Exception) {}
         }
     }
 
     private fun ensureBlock(blockIdx: Long): CompletableFuture<ByteArray> {
         cache[blockIdx]?.let { return it }
+        readFromDisk(blockIdx)?.let { hit ->
+            return CompletableFuture.completedFuture(hit)
+        }
         val fresh = CompletableFuture<ByteArray>()
         val prev = cache.putIfAbsent(blockIdx, fresh)
         if (prev != null) return prev
@@ -317,6 +361,10 @@ private class ParallelBlockPool(private val streamUrl: String) {
                 fresh.completeExceptionally(IOException("Stream released"))
                 return@execute
             }
+            readFromDisk(blockIdx)?.let { hit ->
+                fresh.complete(hit)
+                return@execute
+            }
             val start = blockIdx * BLOCK_SIZE
             val knownTotal = totalSize
             if (knownTotal >= 0 && start >= knownTotal) {
@@ -325,7 +373,7 @@ private class ParallelBlockPool(private val streamUrl: String) {
             }
             val end = if (knownTotal > 0) minOf(knownTotal - 1, start + BLOCK_SIZE - 1) else (start + BLOCK_SIZE - 1)
             var lastErr: Exception? = null
-            for (attempt in 1..3) {
+            for (attempt in 1..4) {
                 try {
                     val req = Request.Builder()
                         .url(streamUrl)
@@ -349,13 +397,14 @@ private class ParallelBlockPool(private val streamUrl: String) {
                             if (cl != null && cl > 0) totalSize = cl
                         }
                         val bytes = resp.body?.bytes() ?: ByteArray(0)
+                        writeToDisk(blockIdx, bytes)
                         fresh.complete(bytes)
                         return@execute
                     }
                 } catch (e: IOException) {
                     lastErr = e
                     if (e.message?.contains("Encrypted file", ignoreCase = true) == true) break
-                    if (attempt < 3 && !released.get()) Thread.sleep(250L * attempt)
+                    if (attempt < 4 && !released.get()) Thread.sleep(300L * attempt)
                 } catch (e: Exception) {
                     lastErr = e
                     break
@@ -377,8 +426,14 @@ private class ParallelBlockPool(private val streamUrl: String) {
     fun release() {
         if (released.compareAndSet(false, true)) {
             cache.clear()
+            diskBlocks.clear()
             executor.shutdownNow()
             client.connectionPool.evictAll()
+            synchronized(diskLock) {
+                try { raf?.close() } catch (_: Exception) {}
+                raf = null
+                try { diskFile.delete() } catch (_: Exception) {}
+            }
         }
     }
 }
@@ -458,10 +513,10 @@ private class ParallelRangeDataSource(private val pool: ParallelBlockPool) : Bas
 private fun ExoStreamPlayer(streamUrl: String) {
     val context = LocalContext.current
     var playerError by remember(streamUrl) { mutableStateOf<String?>(null) }
-    val blockPool = remember(streamUrl) { ParallelBlockPool(streamUrl) }
+    val blockPool = remember(streamUrl) { ParallelBlockPool(streamUrl, context.cacheDir) }
     val exoPlayer = remember(streamUrl) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(30_000, 120_000, 4_500, 6_000)
+            .setBufferDurationsMs(45_000, 150_000, 3_500, 5_000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val parallelFactory = DataSource.Factory { ParallelRangeDataSource(blockPool) }

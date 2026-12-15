@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.3)
+# TeleCloud Drive (v1.5.4)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,10 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.3
+## What's New in v1.5.4
+- **Fast-Start + `48 MB` Disk-Backed Sliding Stream Cache (`PreviewViewers.kt`)**: Keeps fast `~3.5s` playback start while continuously banking up to `48 MB` ahead onto temporary app cache (`preview_stream_*.bin`, auto-deleted on player close) with only `~12 MB` hot RAM — surviving fluctuating mobile signal drops and high-bitrate scene bursts smoothly.
+
+## Highlights from v1.5.3
 - **Deeper Full-Play Buffering (`16 MB` Look-Ahead / `8` HTTP/1.1 Lanes)**: Expands `ParallelBlockPool` to `8` concurrent `HTTP/1.1` connections, `16 MB` look-ahead prefetch (`28 MB` pool), and `30s–120s` `DefaultLoadControl` (`4.5s` initial pre-buffer) so HD videos play smoothly to the end with zero mid-video stalls.
 - **Full-Screen Distraction-Free Player with `⋮` Three-Dots Menu**: Replaces the bulky top action ribbon inside the video/image viewer with a sleek floating top bar (`←` back + **`⋮`** menu containing **Save to Device**, **Share Public Link**, **Delete Permanently** with confirmation, and **Close**) — giving full-screen viewing with zero accidental Delete taps.
 - **Real File-Manager Folder Organization (Separate `Move` & `Rename` + Drag-and-Drop)**:
