@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Stop
@@ -92,6 +93,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -279,6 +281,9 @@ fun LiveTransferBanner() {
     }
 
     val pct = if (snap.totalBytes > 0L) (snap.doneBytes.toFloat() / snap.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+    val pctText = if (snap.totalBytes > 0L) String.format(Locale.US, "%.1f%%", (pct * 100f).coerceIn(0f, 100f)) else "..."
+    val elapsedTxt = if (snap.startedAtMs > 0L) "⏱ ${formatDurationCompact((System.currentTimeMillis() - snap.startedAtMs) / 1000L)}" else ""
+    val etaTxt = if (snap.etaSeconds > 0L) "ETA ~${formatDurationCompact(snap.etaSeconds)}" else ""
     val speedTxt = when {
         snap.paused -> "PAUSED"
         snap.waitingForWifi -> snap.statusNote
@@ -300,9 +305,16 @@ fun LiveTransferBanner() {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val metaParts = buildList {
+                        add(pctText)
+                        add("${formatBytes(snap.doneBytes)} / ${if (snap.totalBytes > 0L) formatBytes(snap.totalBytes) else "?"}")
+                        add(speedTxt)
+                        if (elapsedTxt.isNotBlank()) add(elapsedTxt)
+                        if (etaTxt.isNotBlank()) add(etaTxt)
+                        if (snap.queuedCount > 0) add("+${snap.queuedCount} queued")
+                    }.joinToString(" • ")
                     Text(
-                        text = "${formatBytes(snap.doneBytes)} / ${if (snap.totalBytes > 0L) formatBytes(snap.totalBytes) else "?"} • $speedTxt" +
-                            if (snap.queuedCount > 0) " • +${snap.queuedCount} queued" else "",
+                        text = metaParts,
                         style = MaterialTheme.typography.bodySmall,
                         color = if (snap.waitingForWifi) Color(0xFFFBBF24) else Color(0xFF38BDF8)
                     )
@@ -375,6 +387,8 @@ fun DriveExplorerTab(
     var showPeopleManager by remember { mutableStateOf(false) }
     var tagPersonEntry by remember { mutableStateOf<DriveEntry?>(null) }
     var generatingThumbs by remember { mutableStateOf(false) }
+    var clipTargetEntries by remember { mutableStateOf<List<DriveEntry>>(emptyList()) }
+    var indexingSearch by remember { mutableStateOf(false) }
 
     fun reloadPeople() {
         scope.launch {
@@ -483,7 +497,7 @@ fun DriveExplorerTab(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search...") },
+                placeholder = { Text("Search files, doc words, or people...") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
@@ -571,6 +585,19 @@ fun DriveExplorerTab(
                 label = { Text(if (selectMode) "Cancel Select" else "Select") }
             )
             if (selectedPaths.isNotEmpty()) {
+                val clipEligible = entries.filter {
+                    it.path in selectedPaths && !it.isDir && (it.ext in SyncRule.IMAGE_EXTS || it.ext in SyncRule.VIDEO_EXTS)
+                }
+                if (clipEligible.isNotEmpty()) {
+                    OutlinedButton(
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF38BDF8)),
+                        onClick = { clipTargetEntries = clipEligible }
+                    ) {
+                        Icon(Icons.Default.Movie, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Clip (${clipEligible.size})")
+                    }
+                }
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                     onClick = { confirmDeletePaths = selectedPaths.toList() }
@@ -579,6 +606,26 @@ fun DriveExplorerTab(
                     Spacer(Modifier.width(4.dp))
                     Text("Delete (${selectedPaths.size})")
                 }
+            }
+            OutlinedButton(
+                enabled = !indexingSearch,
+                onClick = {
+                    indexingSearch = true
+                    scope.launch {
+                        try {
+                            val st = withContext(Dispatchers.IO) { api.startDeepSearchIndex(false) }
+                            onNotify(if (st.total > 0) "Indexing words inside ${st.total} PDF/Word/Excel/Text file(s)..." else "Document search index ready (${st.indexedCount} indexed)")
+                        } catch (e: Exception) {
+                            onNotify(e.message ?: "Index failed")
+                        } finally {
+                            indexingSearch = false
+                        }
+                    }
+                }
+            ) {
+                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Index Docs")
             }
             OutlinedButton(
                 enabled = !generatingThumbs,
@@ -793,6 +840,16 @@ fun DriveExplorerTab(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFF94A3B8)
                             )
+                            if (entry.matchSnippet.isNotBlank()) {
+                                Text(
+                                    entry.matchSnippet,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF38BDF8),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                             Row(horizontalArrangement = Arrangement.Center) {
                                 IconButton(onClick = { shareEntry = entry }) {
                                     Icon(Icons.Default.Share, contentDescription = "Share")
@@ -860,6 +917,15 @@ fun DriveExplorerTab(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (entry.matchSnippet.isNotBlank()) {
+                                    Text(
+                                        text = entry.matchSnippet,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF38BDF8),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                             if (!entry.isDir) {
                                 IconButton(onClick = { triggerSave(entry) }) {
@@ -1137,6 +1203,16 @@ fun DriveExplorerTab(
                                             Text("${p.count} photo/video(s)", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                                         }
                                         TextButton(onClick = { showPeopleManager = false; filterByPerson(p.id) }) { Text("View") }
+                                        TextButton(onClick = {
+                                            showPeopleManager = false
+                                            scope.launch {
+                                                try {
+                                                    val (_, files) = withContext(Dispatchers.IO) { api.getPeople(p.id) }
+                                                    if (files.isEmpty()) onNotify("No media for ${p.name}")
+                                                    else clipTargetEntries = files
+                                                } catch (e: Exception) { onNotify(e.message ?: "Could not load media") }
+                                            }
+                                        }) { Text("Clip") }
                                         TextButton(onClick = { renameTarget = p; renameInput = if (p.unnamed) "" else p.name }) { Text("Name") }
                                         if (mergeSource == null) {
                                             TextButton(onClick = { mergeSource = p; onNotify("Now tap Merge-Into on target person") }) { Text("Merge") }
@@ -1358,6 +1434,107 @@ fun DriveExplorerTab(
                     }
                 },
                 confirmButton = { TextButton(onClick = { showSharesManager = false }) { Text("Close") } }
+            )
+        }
+
+        if (clipTargetEntries.isNotEmpty()) {
+            val defaultClipName = "Highlight_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())}"
+            var clipTitle by remember(clipTargetEntries) { mutableStateOf(defaultClipName) }
+            var secPerPhoto by remember { mutableFloatStateOf(3f) }
+            var secPerVideo by remember { mutableFloatStateOf(5f) }
+            var uploadClipDrive by remember { mutableStateOf(true) }
+            var encryptClip by remember { mutableStateOf(false) }
+            var saveClipPhone by remember { mutableStateOf(true) }
+            var clipBusy by remember { mutableStateOf(false) }
+            var clipStatus by remember { mutableStateOf("") }
+
+            AlertDialog(
+                onDismissRequest = { if (!clipBusy) clipTargetEntries = emptyList() },
+                title = { Text("🎬 Create Highlight Video Clip") },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Selected ${clipTargetEntries.size.coerceAtMost(16)} photo/video(s). Renders on your phone's GPU & clears temp work files immediately.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        OutlinedTextField(value = clipTitle, onValueChange = { clipTitle = it }, label = { Text("Clip Title") }, singleLine = true, enabled = !clipBusy)
+                        Text("Seconds per photo: ${secPerPhoto.toInt()}s", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(2f, 3f, 4f).forEach { s ->
+                                FilterChip(selected = secPerPhoto == s, onClick = { if (!clipBusy) secPerPhoto = s }, label = { Text("${s.toInt()}s") })
+                            }
+                        }
+                        Text("Max seconds per video: ${secPerVideo.toInt()}s", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(4f, 5f, 8f).forEach { s ->
+                                FilterChip(selected = secPerVideo == s, onClick = { if (!clipBusy) secPerVideo = s }, label = { Text("${s.toInt()}s") })
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = uploadClipDrive, onCheckedChange = { if (!clipBusy) uploadClipDrive = it })
+                            Text("Upload MP4 to TeleCloud (${if (currentPath == "/") "/Highlights" else currentPath})")
+                        }
+                        if (uploadClipDrive) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = encryptClip, onCheckedChange = { if (!clipBusy) encryptClip = it })
+                                Text("Encrypt with Vault 🔒")
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = saveClipPhone, onCheckedChange = { if (!clipBusy) saveClipPhone = it })
+                            Text("Save copy to Phone Movies/TeleCloud_Clips")
+                        }
+                        if (clipStatus.isNotBlank()) {
+                            Text(clipStatus, color = Color(0xFF38BDF8), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !clipBusy && (uploadClipDrive || saveClipPhone),
+                        onClick = {
+                            if (uploadClipDrive && encryptClip && serverStatus?.vaultUnlocked != true) {
+                                onNotify("Unlock Vault in Vault & 2FA tab first")
+                                return@Button
+                            }
+                            val items = clipTargetEntries
+                            clipBusy = true
+                            clipStatus = "Starting..."
+                            scope.launch {
+                                try {
+                                    val cleanName = clipTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "Highlight" } + ".mp4"
+                                    val remoteDest = if (uploadClipDrive) {
+                                        if (currentPath == "/") "/Highlights/$cleanName" else "$currentPath/$cleanName"
+                                    } else null
+                                    val msg = withContext(Dispatchers.IO) {
+                                        HighlightClipMaker.buildAndSaveHighlightClip(
+                                            context = context,
+                                            api = api,
+                                            entries = items,
+                                            clipTitle = clipTitle,
+                                            photoSeconds = secPerPhoto,
+                                            videoMaxSeconds = secPerVideo,
+                                            uploadToDrivePath = remoteDest,
+                                            encryptUpload = encryptClip,
+                                            saveToPhoneMovies = saveClipPhone,
+                                            onProgress = { txt -> clipStatus = txt }
+                                        )
+                                    }
+                                    clipBusy = false
+                                    clipTargetEntries = emptyList()
+                                    selectMode = false
+                                    selectedPaths = emptySet()
+                                    onNotify(msg)
+                                    reload(currentPath)
+                                } catch (e: Exception) {
+                                    clipBusy = false
+                                    clipStatus = e.message ?: "Clip creation failed"
+                                    onNotify(clipStatus)
+                                }
+                            }
+                        }
+                    ) { Text(if (clipBusy) "Rendering..." else "Create Clip") }
+                },
+                dismissButton = {
+                    TextButton(enabled = !clipBusy, onClick = { clipTargetEntries = emptyList() }) { Text("Cancel") }
+                }
             )
         }
 
@@ -1702,6 +1879,7 @@ fun BackupAndSettingsTab(
     var familyUsers by remember { mutableStateOf<List<FamilyUser>>(emptyList()) }
     var newFamUser by remember { mutableStateOf("") }
     var newFamPass by remember { mutableStateOf("") }
+    var newFamSharedTg by remember { mutableStateOf(true) }
 
     var tgApiId by remember { mutableStateOf("") }
     var tgApiHash by remember { mutableStateOf("") }
@@ -1713,7 +1891,7 @@ fun BackupAndSettingsTab(
 
     var aiStatus by remember { mutableStateOf<AiStatus?>(null) }
     var aiKeyInput by remember { mutableStateOf("") }
-    var aiModelInput by remember { mutableStateOf("gemini-3.8-flash") }
+    var aiModelInput by remember { mutableStateOf("gemini-4-hydrogen") }
 
     fun loadStatus() {
         scope.launch {
@@ -1780,7 +1958,7 @@ fun BackupAndSettingsTab(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("gemini-3.8-flash", "gemini-3-flash-preview", "gemini-4-neon").forEach { m ->
+                    listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-4-neon").forEach { m ->
                         FilterChip(selected = aiModelInput == m, onClick = { aiModelInput = m }, label = { Text(m) })
                     }
                 }
@@ -1909,31 +2087,47 @@ fun BackupAndSettingsTab(
                         Spacer(Modifier.width(8.dp))
                         Text("Family Multi-User Accounts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     }
-                    Text("Give your sister or family their own private TeleCloud storage & Telegram account on this server.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                    Text("Create private accounts for family members. Keep 'Use Host Telegram' ON for zero setup, or turn it OFF so they link their own Telegram.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                     OutlinedTextField(value = newFamUser, onValueChange = { newFamUser = it }, label = { Text("Username (e.g. sister)") }, singleLine = true)
                     OutlinedTextField(value = newFamPass, onValueChange = { newFamPass = it }, label = { Text("Password (min 8 chars)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text("Use Host's Linked Telegram", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = newFamSharedTg, onCheckedChange = { newFamSharedTg = it })
+                    }
                     Button(onClick = {
                         scope.launch {
                             try {
-                                withContext(Dispatchers.IO) { api.createUser(newFamUser, newFamPass) }
+                                val mode = if (newFamSharedTg) "shared" else "own"
+                                withContext(Dispatchers.IO) { api.createUser(newFamUser, newFamPass, mode) }
                                 newFamUser = ""; newFamPass = ""
                                 familyUsers = withContext(Dispatchers.IO) { api.listUsers() }
-                                onNotify("Created family account!")
+                                onNotify("Created family account ($mode Telegram)!")
                             } catch (e: Exception) { onNotify(e.message ?: "Failed") }
                         }
-                    }) { Text("Create Isolated Account") }
+                    }) { Text("Create Family Account") }
 
                     familyUsers.forEach { u ->
                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("${u.username} (${u.role})", fontWeight = FontWeight.SemiBold)
+                                val modeTxt = if (u.username == "admin") "Host" else if (u.storageMode == "shared") "Shared TG" else "Own TG"
                                 Text(
-                                    (if (u.tgAuthorized) "Telegram Linked" else "Telegram Not Linked") + " • ${u.fileCount} files (${formatBytes(u.totalBytes)})",
+                                    "$modeTxt • " + (if (u.tgAuthorized) "Ready" else "Not Linked") + " • ${u.fileCount} files (${formatBytes(u.totalBytes)})",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF94A3B8)
                                 )
                             }
                             if (u.username != "admin") {
+                                TextButton(onClick = {
+                                    val nextMode = if (u.storageMode == "shared") "own" else "shared"
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { api.setUserStorageMode(u.username, nextMode) }
+                                            familyUsers = withContext(Dispatchers.IO) { api.listUsers() }
+                                            onNotify("${u.username} switched to $nextMode Telegram")
+                                        } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                                    }
+                                }) { Text(if (u.storageMode == "shared") "Own TG" else "Shared TG") }
                                 IconButton(onClick = {
                                     scope.launch {
                                         try {

@@ -148,7 +148,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.3.0',
+      version: '1.4.0',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -208,12 +208,13 @@ async function handleApi(req, res, u) {
 
   const ws = authRes.ws;
   await ws.ensureBooted();
-  const { auth, cfg, index, storage, uploads, vaultRecovery, shares, thumbs, peopleAi } = ws;
+  const { auth, cfg, index, storage, uploads, vaultRecovery, shares, thumbs, peopleAi, contentSearch } = ws;
 
   if (req.method === 'GET' && pathname === '/api/status') {
     return sendJson(res, 200, {
       username: cfg.username,
       role: ws.role,
+      storageMode: ws.storageMode,
       tg: {
         hasCredentials: storage.hasCredentials(),
         apiId: cfg.tgApiId || null,
@@ -234,6 +235,7 @@ async function handleApi(req, res, u) {
       activeUploads: uploads.sessions.size,
       webdavUrl: `${originOf(req)}${MOUNT_PREFIX}/`,
       ai: peopleAi.getStatus(),
+      search: contentSearch.getStatus(),
     });
   }
 
@@ -270,11 +272,29 @@ async function handleApi(req, res, u) {
     }
     if (req.method === 'POST' && pathname === '/api/admin/users') {
       const body = await readJsonBody(req);
-      const created = manager.createUser({ username: body.username, password: body.password });
+      const created = manager.createUser({
+        username: body.username,
+        password: body.password,
+        storageMode: body.storageMode === 'shared' ? 'shared' : 'own',
+      });
+      if (created.storageMode === 'shared') {
+        await created.ws.ensureBooted().catch(() => {});
+      }
       return sendJson(res, 201, {
         ok: true,
-        user: { username: created.username, role: created.role, createdAt: created.createdAt },
+        user: {
+          username: created.username,
+          role: created.role,
+          storageMode: created.storageMode,
+          createdAt: created.createdAt,
+        },
       });
+    }
+    const modeUserMatch = /^\/api\/admin\/users\/([a-zA-Z0-9_-]+)\/storage-mode$/.exec(pathname);
+    if (req.method === 'POST' && modeUserMatch) {
+      const body = await readJsonBody(req);
+      const resMode = await manager.setUserStorageMode(modeUserMatch[1], body.storageMode);
+      return sendJson(res, 200, { ok: true, ...resMode });
     }
     const delUserMatch = /^\/api\/admin\/users\/([a-zA-Z0-9_-]+)$/.exec(pathname);
     if (req.method === 'DELETE' && delUserMatch) {
@@ -497,9 +517,54 @@ async function handleApi(req, res, u) {
   if (req.method === 'GET' && pathname === '/api/fs/search') {
     const q = u.searchParams.get('q') || '';
     const root = norm(u.searchParams.get('path') || '/');
+    const deep = u.searchParams.get('deep') !== '0';
     const orig = originOf(req);
-    const entries = index.search(q, root).map((n) => formatEntry(n, ws, orig));
-    return sendJson(res, 200, { query: q, entries });
+    const byKey = new Map();
+    for (const n of index.search(q, root)) {
+      const entry = formatEntry(n, ws, orig);
+      entry.matchType = 'name';
+      byKey.set(keyOf(n.path), entry);
+    }
+    if (deep && q.trim()) {
+      for (const hit of contentSearch.searchContent(q, root)) {
+        const k = keyOf(hit.node.path);
+        const existing = byKey.get(k);
+        if (existing) {
+          existing.matchSnippet = hit.matchSnippet;
+          if (!existing.matchType) existing.matchType = hit.matchType;
+        } else {
+          const entry = formatEntry(hit.node, ws, orig);
+          entry.matchType = hit.matchType;
+          entry.matchSnippet = hit.matchSnippet;
+          byKey.set(k, entry);
+        }
+      }
+      const ql = q.trim().toLowerCase();
+      for (const n of index.nodes.values()) {
+        if (n.type !== 'file') continue;
+        if (root !== '/' && !keyOf(n.path).startsWith(keyOf(root) + '/')) continue;
+        const ppl = peopleAi.getFilePeople(n.path);
+        if (ppl.some((p) => p.name.toLowerCase().includes(ql))) {
+          const k = keyOf(n.path);
+          if (!byKey.has(k)) {
+            const entry = formatEntry(n, ws, orig);
+            entry.matchType = 'person';
+            entry.matchSnippet = `Person: ${ppl.map((p) => p.name).join(', ')}`;
+            byKey.set(k, entry);
+          }
+        }
+      }
+    }
+    return sendJson(res, 200, { query: q, deep, entries: [...byKey.values()] });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/search/status') {
+    return sendJson(res, 200, contentSearch.getStatus());
+  }
+
+  if (req.method === 'POST' && pathname === '/api/search/index') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 202, contentSearch.startBatchIndex({ force: Boolean(body.force) }));
   }
 
   if (req.method === 'GET' && pathname === '/api/fs/thumb') {
@@ -629,6 +694,7 @@ async function handleApi(req, res, u) {
     if (removed.length) uploads._cleanupOrphans(removed);
     thumbs.move(body.from, body.to);
     peopleAi.onFileMoved(body.from, body.to);
+    contentSearch.onFileMoved(body.from, body.to);
     return sendJson(res, 200, { ok: true, entry: formatEntry(index.get(norm(body.to)), ws, originOf(req)) });
   }
 
@@ -663,6 +729,7 @@ async function handleApi(req, res, u) {
     const removed = index.remove(p);
     thumbs.remove(p);
     peopleAi.onFileDeleted(p);
+    contentSearch.onFileDeleted(p);
     await deleteOrphanPartsImmediate(removed);
     return sendJson(res, 200, { ok: true, deletedParts: removed.length });
   }
@@ -678,6 +745,7 @@ async function handleApi(req, res, u) {
         allRemoved.push(...index.remove(p));
         thumbs.remove(p);
         peopleAi.onFileDeleted(p);
+        contentSearch.onFileDeleted(p);
       } catch {}
     }
     await deleteOrphanPartsImmediate(allRemoved);
@@ -794,7 +862,8 @@ async function handleApi(req, res, u) {
   const completeMatch = /^\/api\/upload\/([a-f0-9]+)\/complete$/.exec(pathname);
   if (req.method === 'POST' && completeMatch) {
     const node = await uploads.complete(completeMatch[1]);
-    return sendJson(res, 200, { ok: true, entry: formatEntry(node) });
+    contentSearch.enqueueFile(node.path);
+    return sendJson(res, 200, { ok: true, entry: formatEntry(node, ws, originOf(req)) });
   }
 
   const abortMatch = /^\/api\/upload\/([a-f0-9]+)$/.exec(pathname);
@@ -957,7 +1026,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.3.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.4.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 }
 

@@ -12,14 +12,16 @@ const { VaultRecoveryManager } = require('./vault-recovery');
 const { ShareManager } = require('./shares');
 const { ThumbStore } = require('./thumbs');
 const { PeopleAiStore } = require('./people-ai');
+const { ContentSearchStore } = require('./content-search');
 
 const USERNAME_RE = /^[a-z0-9][a-z0-9_-]{1,23}$/;
 
 class UserWorkspace {
-  constructor({ username, role = 'user', dataDir, log }) {
+  constructor({ username, role = 'user', dataDir, getAdminWorkspace = null, log }) {
     this.username = username;
     this.role = role;
     this.dataDir = dataDir;
+    this.getAdminWorkspace = getAdminWorkspace;
     this.log = log || (() => {});
 
     this.auth = new ConfigAuth(dataDir);
@@ -80,13 +82,25 @@ class UserWorkspace {
     });
 
     this.thumbs = new ThumbStore({ dataDir });
+    this.contentSearch = new ContentSearchStore({
+      dataDir,
+      index: this.index,
+      storage: this.storage,
+      log: (...args) => this.log(`[${this.username}]`, ...args),
+    });
     this.peopleAi = new PeopleAiStore({
       dataDir,
       index: this.index,
       storage: this.storage,
       thumbs: this.thumbs,
+      onMediaAnalyzed: (fp, node, info) => this.contentSearch.appendAiMediaText(fp, node, info),
       log: (...args) => this.log(`[${this.username}]`, ...args),
     });
+  }
+
+  get storageMode() {
+    if (this.role === 'admin') return 'own';
+    return this.cfg.storageMode === 'shared' ? 'shared' : 'own';
   }
 
   scheduleIndexBackup() {
@@ -109,12 +123,19 @@ class UserWorkspace {
   }
 
   async finalizeTelegramLogin() {
-    this.cfg.tgSession = this.storage.sessionString();
-    const ch = await this.storage.ensureChannel(this.cfg.tgChannel);
-    this.cfg.tgChannel = ch;
-    this.auth.save();
+    if (this.storageMode === 'shared') {
+      this.cfg.tgSession = '';
+      const ch = await this.storage.ensureSharedChannel(this.cfg.tgChannel, this.username);
+      if (ch) this.cfg.tgChannel = ch;
+      this.auth.save();
+    } else {
+      this.cfg.tgSession = this.storage.sessionString();
+      const ch = await this.storage.ensureChannel(this.cfg.tgChannel);
+      this.cfg.tgChannel = ch;
+      this.auth.save();
+    }
 
-    if (this.index.stats().files === 0) {
+    if (this.index.stats().files === 0 && this.storageMode !== 'shared') {
       try {
         const remote = await this.storage.findLatestIndex(0);
         if (remote && remote.data) {
@@ -135,6 +156,20 @@ class UserWorkspace {
   async ensureBooted() {
     if (this._bootPromise) return this._bootPromise;
     this._bootPromise = (async () => {
+      if (this.storageMode === 'shared' && this.getAdminWorkspace) {
+        const adminWs = this.getAdminWorkspace();
+        if (adminWs && adminWs !== this) {
+          await adminWs.ensureBooted();
+          this.storage.attachSharedSource(adminWs.storage);
+          if (adminWs.storage.authorized) {
+            await this.finalizeTelegramLogin().catch((e) =>
+              this.log(`[${this.username}] Shared family channel init warning:`, e.message),
+            );
+            this.log(`[${this.username}] Shared host Telegram attached (${this.storage.channelInfo?.title || 'channel'})`);
+          }
+          return;
+        }
+      }
       if (this.storage.hasCredentials()) {
         const ok = await this.storage.checkAuthorized();
         if (ok) {
@@ -151,6 +186,7 @@ class UserWorkspace {
   async shutdown() {
     clearTimeout(this.cloudBackupTimer);
     this.index.saveNow();
+    this.contentSearch.saveNow();
     await this.storage.disconnect().catch(() => {});
   }
 }
@@ -212,6 +248,7 @@ class WorkspaceManager {
       username: uname,
       role: rec.role || 'user',
       dataDir: this._userDir(uname),
+      getAdminWorkspace: () => this.getWorkspace('admin'),
       log: this.log,
     });
     this.workspaces.set(uname, ws);
@@ -223,23 +260,28 @@ class WorkspaceManager {
   }
 
   listUsers() {
+    const adminWs = this.getWorkspace('admin');
     const out = [];
     for (const rec of this.userRecords.values()) {
       const loaded = this.workspaces.get(rec.username);
       let stats = null;
       let tgAuthorized = false;
+      let storageMode = rec.role === 'admin' ? 'own' : 'own';
       if (loaded) {
         stats = loaded.index.stats();
-        tgAuthorized = loaded.storage.authorized;
+        storageMode = loaded.storageMode;
+        tgAuthorized = storageMode === 'shared' ? Boolean(adminWs.storage.authorized) : loaded.storage.authorized;
       } else {
         try {
           const cfg = JSON.parse(fs.readFileSync(path.join(this._userDir(rec.username), 'config.json'), 'utf8'));
-          tgAuthorized = Boolean(cfg.tgSession);
+          storageMode = cfg.storageMode === 'shared' ? 'shared' : 'own';
+          tgAuthorized = storageMode === 'shared' ? Boolean(adminWs.storage.authorized) : Boolean(cfg.tgSession);
         } catch {}
       }
       out.push({
         username: rec.username,
         role: rec.role,
+        storageMode,
         createdAt: rec.createdAt,
         loaded: Boolean(loaded),
         tgAuthorized,
@@ -249,7 +291,7 @@ class WorkspaceManager {
     return out;
   }
 
-  createUser({ username, password }) {
+  createUser({ username, password, storageMode = 'own' }) {
     const uname = String(username || '').trim().toLowerCase();
     if (!USERNAME_RE.test(uname)) {
       throw Object.assign(
@@ -263,6 +305,7 @@ class WorkspaceManager {
     if (!password || String(password).length < 8) {
       throw Object.assign(new Error('Password must be at least 8 characters.'), { status: 400 });
     }
+    const mode = storageMode === 'shared' ? 'shared' : 'own';
 
     const dir = this._userDir(uname);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -274,6 +317,7 @@ class WorkspaceManager {
         hmacSecret: crypto.randomBytes(32).toString('hex'),
         apiToken: crypto.randomBytes(32).toString('hex'),
         encryptionMode: 'vault',
+        storageMode: mode,
       };
       fs.writeFileSync(cfgFile, JSON.stringify(initialCfg, null, 2), { mode: 0o600 });
     }
@@ -282,8 +326,25 @@ class WorkspaceManager {
     this.userRecords.set(uname, rec);
     this._saveManifest();
     const ws = this.getWorkspace(uname);
-    this.log(`Created family user workspace: ${uname}`);
-    return { username: uname, role: 'user', createdAt: rec.createdAt, ws };
+    this.log(`Created family user workspace: ${uname} (${mode})`);
+    return { username: uname, role: 'user', storageMode: mode, createdAt: rec.createdAt, ws };
+  }
+
+  async setUserStorageMode(username, storageMode) {
+    const uname = String(username || '').trim().toLowerCase();
+    if (uname === 'admin') throw Object.assign(new Error('Admin always uses own Telegram account.'), { status: 400 });
+    const ws = this.getWorkspace(uname);
+    if (!ws) throw Object.assign(new Error('User not found.'), { status: 404 });
+    const nextMode = storageMode === 'shared' ? 'shared' : 'own';
+    ws.cfg.storageMode = nextMode;
+    ws.cfg.tgChannel = null;
+    ws.auth.save();
+    ws._bootPromise = null;
+    if (nextMode === 'own') {
+      ws.storage.detachSharedSource(ws.cfg);
+    }
+    await ws.ensureBooted();
+    return { username: uname, storageMode: ws.storageMode, tgAuthorized: ws.storage.authorized };
   }
 
   async deleteUser(username, deleteData = true) {

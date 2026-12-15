@@ -157,7 +157,9 @@ class ApiClient(private val prefs: AppPrefs) {
                 mtime = o.optLong("mtime", 0L),
                 hasThumb = o.optBoolean("hasThumb", false),
                 thumbUrl = o.optString("thumbUrl", ""),
-                people = ppl
+                people = ppl,
+                matchType = o.optString("matchType", ""),
+                matchSnippet = o.optString("matchSnippet", "")
             )
         }
 
@@ -286,9 +288,10 @@ class ApiClient(private val prefs: AppPrefs) {
         mtime: Long,
         mime: String?,
         input: InputStream,
+        encrypt: Boolean? = null,
         onProgress: (Long, Long) -> Unit = { _, _ -> }
     ) {
-        val uploadId = initUpload(targetPath, size, mtime, mime)
+        val uploadId = initUpload(targetPath, size, mtime, mime, encrypt)
         try {
             if (size > 0L) {
                 val chunkSize = 4 * 1024 * 1024
@@ -528,6 +531,7 @@ class ApiClient(private val prefs: AppPrefs) {
             FamilyUser(
                 username = o.getString("username"),
                 role = o.optString("role", "user"),
+                storageMode = o.optString("storageMode", "own"),
                 tgAuthorized = o.optBoolean("tgAuthorized", false),
                 fileCount = st?.optInt("files", 0) ?: 0,
                 totalBytes = st?.optLong("bytes", 0L) ?: 0L
@@ -535,8 +539,43 @@ class ApiClient(private val prefs: AppPrefs) {
         }
     }
 
-    fun createUser(username: String, password: String) {
-        authPost("/api/admin/users", JSONObject().put("username", username.trim()).put("password", password))
+    fun createUser(username: String, password: String, storageMode: String = "own") {
+        authPost(
+            "/api/admin/users",
+            JSONObject()
+                .put("username", username.trim())
+                .put("password", password)
+                .put("storageMode", storageMode)
+        )
+    }
+
+    fun setUserStorageMode(username: String, storageMode: String) {
+        authPost(
+            "/api/admin/users/${enc(username)}/storage-mode",
+            JSONObject().put("storageMode", storageMode)
+        )
+    }
+
+    fun getSearchStatus(): SearchIndexStatus {
+        val o = authGet("/api/search/status")
+        val st = o.optJSONObject("state")
+        return SearchIndexStatus(
+            indexedCount = o.optInt("indexedCount", 0),
+            running = st?.optBoolean("running", false) ?: false,
+            done = st?.optInt("done", 0) ?: 0,
+            total = st?.optInt("total", 0) ?: 0
+        )
+    }
+
+    fun startDeepSearchIndex(force: Boolean = false): SearchIndexStatus {
+        val o = authPost("/api/search/index", JSONObject().put("force", force))
+        val st = o.optJSONObject("state")
+        return SearchIndexStatus(
+            indexedCount = o.optInt("indexedCount", 0),
+            running = st?.optBoolean("running", false) ?: false,
+            done = st?.optInt("done", 0) ?: 0,
+            total = st?.optInt("total", 0) ?: 0
+        )
     }
 
     fun deleteUser(username: String) {
@@ -603,7 +642,7 @@ class ApiClient(private val prefs: AppPrefs) {
         return AiStatus(
             hasKey = o.optBoolean("hasKey", false),
             keyMasked = o.optString("keyMasked", ""),
-            model = o.optString("model", "gemini-3.8-flash"),
+            model = o.optString("model", "gemini-4-hydrogen"),
             personCount = o.optInt("personCount", 0),
             taggedFilesCount = o.optInt("taggedFilesCount", 0),
             scanning = sp?.optBoolean("running", false) ?: false,

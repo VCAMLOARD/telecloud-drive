@@ -22,7 +22,7 @@ data class PersonSummary(
 data class AiStatus(
     val hasKey: Boolean = false,
     val keyMasked: String = "",
-    val model: String = "gemini-3.8-flash",
+    val model: String = "gemini-4-hydrogen",
     val personCount: Int = 0,
     val taggedFilesCount: Int = 0,
     val scanning: Boolean = false,
@@ -30,6 +30,13 @@ data class AiStatus(
     val scanTotal: Int = 0,
     val scanCurrent: String = "",
     val scanLastError: String = ""
+)
+
+data class SearchIndexStatus(
+    val indexedCount: Int = 0,
+    val running: Boolean = false,
+    val done: Int = 0,
+    val total: Int = 0
 )
 
 data class UploadInitInfo(
@@ -48,7 +55,9 @@ data class DriveEntry(
     val mtime: Long,
     val hasThumb: Boolean = false,
     val thumbUrl: String = "",
-    val people: List<PersonTag> = emptyList()
+    val people: List<PersonTag> = emptyList(),
+    val matchType: String = "",
+    val matchSnippet: String = ""
 ) {
     val isDir: Boolean get() = type == "dir"
     val ext: String get() = name.substringAfterLast('.', "").lowercase(Locale.US)
@@ -124,6 +133,7 @@ data class ShareLink(
 data class FamilyUser(
     val username: String,
     val role: String,
+    val storageMode: String = "own",
     val tgAuthorized: Boolean,
     val fileCount: Int,
     val totalBytes: Long

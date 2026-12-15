@@ -47,11 +47,22 @@ data class TransferSnapshot(
     val waitingForWifi: Boolean = false,
     val upSpeedBps: Long = 0L,
     val downSpeedBps: Long = 0L,
+    val startedAtMs: Long = 0L,
+    val etaSeconds: Long = -1L,
     val statusNote: String = "",
     val lastError: String? = null,
     val lastResultNote: String = "",
     val completedVersion: Int = 0
 )
+
+fun formatDurationCompact(seconds: Long): String {
+    val s = seconds.coerceAtLeast(0L)
+    val h = s / 3600L
+    val m = (s % 3600L) / 60L
+    val rem = s % 60L
+    return if (h > 0L) "${h}h ${String.format(java.util.Locale.US, "%02d", m)}m"
+    else String.format(java.util.Locale.US, "%02d:%02d", m, rem)
+}
 
 data class UploadJob(
     val uri: Uri,
@@ -404,6 +415,8 @@ object TransferManager {
                             waitingForWifi = false,
                             upSpeedBps = 0L,
                             downSpeedBps = 0L,
+                            startedAtMs = System.currentTimeMillis(),
+                            etaSeconds = -1L,
                             statusNote = if (job.urgent) "Urgent priority upload" else "Starting upload..."
                         )
                         try {
@@ -436,6 +449,8 @@ object TransferManager {
                             waitingForWifi = false,
                             upSpeedBps = 0L,
                             downSpeedBps = 0L,
+                            startedAtMs = System.currentTimeMillis(),
+                            etaSeconds = -1L,
                             statusNote = "Saving to Downloads/${dl.subFolder}..."
                         )
                         try {
@@ -599,7 +614,8 @@ object TransferManager {
         var streamEof = false
         val completedBytes = AtomicLong(0L)
         val laneInFlight = ConcurrentHashMap<Int, Int>()
-        val lastSpeedMs = AtomicLong(System.currentTimeMillis())
+        val transferStartMs = System.currentTimeMillis()
+        val lastSpeedMs = AtomicLong(transferStartMs)
         val lastSpeedBytes = AtomicLong(0L)
         val currentSpeedBps = AtomicLong(0L)
 
@@ -615,12 +631,23 @@ object TransferManager {
             if (dt >= 400L && lastSpeedMs.compareAndSet(prevMs, now)) {
                 val prevB = lastSpeedBytes.getAndSet(curDone)
                 val dBytes = (curDone - prevB).coerceAtLeast(0L)
-                currentSpeedBps.set((dBytes * 1000L) / dt)
+                val inst = (dBytes * 1000L) / dt
+                val oldSpd = currentSpeedBps.get()
+                val smooth = if (oldSpd <= 0L) inst else ((oldSpd * 6L + inst * 4L) / 10L)
+                currentSpeedBps.set(smooth)
             }
+            val elapsedMs = (now - transferStartMs).coerceAtLeast(1L)
+            val spd = currentSpeedBps.get().let {
+                if (it > 0L) it else if (elapsedMs > 1200L && curDone > 0L) (curDone * 1000L) / elapsedMs else 0L
+            }
+            val etaSec = if (knownSize != null && knownSize > curDone && spd > 0L) {
+                (knownSize - curDone) / spd
+            } else -1L
             _state.value = _state.value.copy(
                 doneBytes = curDone,
                 totalBytes = knownSize ?: curDone,
-                upSpeedBps = currentSpeedBps.get(),
+                upSpeedBps = spd,
+                etaSeconds = etaSec,
                 statusNote = if (job.urgent) "⚡ Urgent (${parallelLanes}x parallel)" else "Uploading (${parallelLanes}x parallel)..."
             )
         }
@@ -748,21 +775,26 @@ object TransferManager {
     }
 
     private fun executeDownload(context: Context, api: ApiClient, job: DownloadJob) {
-        var lastMs = System.currentTimeMillis()
+        val dlStartMs = System.currentTimeMillis()
+        var lastMs = dlStartMs
         var lastBytes = 0L
         var speed = 0L
         val onProg: (Long, Long) -> Unit = { done, total ->
             val now = System.currentTimeMillis()
             val dt = now - lastMs
             if (dt >= 350L) {
-                speed = ((done - lastBytes).coerceAtLeast(0L) * 1000L) / dt
+                val inst = ((done - lastBytes).coerceAtLeast(0L) * 1000L) / dt
+                speed = if (speed <= 0L) inst else ((speed * 6L + inst * 4L) / 10L)
                 lastMs = now
                 lastBytes = done
             }
+            val effTotal = if (total > 0L) total else job.expectedSize
+            val etaSec = if (effTotal > done && speed > 0L) (effTotal - done) / speed else -1L
             _state.value = _state.value.copy(
                 doneBytes = done,
-                totalBytes = if (total > 0L) total else job.expectedSize,
+                totalBytes = effTotal,
                 downSpeedBps = speed,
+                etaSeconds = etaSec,
                 statusNote = "Downloading..."
             )
         }

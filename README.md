@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.2.0)
+# TeleCloud Drive (v1.4.0)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,18 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.2.0
+## What's New in v1.4.0
+- **Gemini 4 Hydrogen AI People, OCR & Search (`gemini-4-hydrogen`)**: Upgraded default AI Vision model to **`gemini-4-hydrogen`** (plus **`gemini-3.5-flash-lite`** and **`gemini-4-neon`** options) for face/person clustering, naming & filtering, plus extracting searchable OCR text & scene tags in the same pass.
+- **Deep Word Search Inside Files**: Search words and phrases inside **PDF**, **Word (`.docx`)**, **Excel (`.xlsx`/`.xls`/`.csv`)**, **Text/Code**, and **scanned image OCR** (encrypted Vault files stay AES-256-GCM sealed when locked), with inline context snippets in Drive search results.
+- **Live `%`, Elapsed Time & Approximate `ETA`**: Real-time transfer percentage, elapsed timer (`MM:SS`), and smoothed `ETA` on Android Live Transfer Banner + foreground notification, Web Console upload bar, and Windows 11 `T:\` uploader.
+- **Shared-Telegram Option for Family Accounts**: When creating a family account (`sister`, etc.), choose **Use Host's Linked Telegram** (creates a separate private Telegram channel on the host account with zero Telegram API/login setup required for family) OR **Own Telegram** (isolated login), while keeping every user's index, Vault, WebDAV mount, and shares 100% isolated.
+- **On-Device Highlight Video Clip Creator (Android)**: Select photos/videos (or tap **Clip** on any recognized Person) to render a smooth hardware-encoded `1280x720` H.264 MP4 highlight reel directly on your phone and optionally upload it to TeleCloud (with Encryption Vault support) and/or save to `Movies/TeleCloud_Clips`.
+
+## Highlights from v1.3.0
+- **Smooth Zero-Buffer Video Streaming**: `5`-connection parallel Telegram block download + `20 MB` sliding read-ahead chunk cache + `ExoPlayer` `60s–120s` playback buffer.
+- **`2–3x` Parallel `6 MB` Chunked Uploads + Encrypted Thumbnails (`/api/fs/thumb`)**: Concurrent client upload lanes + `8x` parallel Telegram upload slices + cached photo/video thumbnails + 1-tap `Gmail`/`Outlook`/`Yahoo` SMTP presets.
+
+## Highlights from v1.2.0
 - **Prominent Delete & Multi-Select Bulk Delete**: Direct red Delete buttons on every file/folder row, Icon Grid card, and inside preview viewers, plus **Select All / Multi-Select Bulk Delete** (`POST /api/fs/delete-batch`) that immediately purges orphaned Telegram parts too.
 - **Encrypt Before Upload & In-Place Encrypt/Decrypt**: Toggle **`Encrypt: ON/OFF`** directly before picking/uploading files (Android toolbar, Urgent Push, Android Share sheet, Auto-Sync rules, Web toolbar, Windows `T:\` uploader), and encrypt or decrypt existing files in place via the item menu.
 - **Dedicated `Vault & 2FA` Tab + All 2FA Options**: Manage your Zero-Knowledge Vault and 2-Factor Authentication in one place:

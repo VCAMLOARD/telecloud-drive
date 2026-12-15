@@ -1,4 +1,4 @@
-# TeleCloud Drive v1.2.0 — Self-Hosting & User Guide
+# TeleCloud Drive v1.4.0 — Self-Hosting & User Guide
 
 Follow these steps to deploy **TeleCloud Drive** on an Ubuntu Linux cloud VM (such as Oracle Cloud Always-Free Ubuntu) and connect your **Windows 11 Laptop**, **Android Phone**, **Smart Android TV**, **Family Members**, and **WebDAV Explorers**.
 
@@ -93,7 +93,7 @@ Open the **`Vault & 2FA`** tab (bottom bar on Android or top tab in Web Console)
 
 ---
 
-## Part 4: Install & Share Client Apps (v1.2.0)
+## Part 4: Install & Share Client Apps (v1.4.0)
 
 Share these links with your own devices or family members:
 - `https://<your-server-url>/downloads/TeleCloud.apk` (Android Phone & Smart Android TV)
@@ -104,13 +104,16 @@ Share these links with your own devices or family members:
 - **Pre-Upload Encryption (`Encrypt: ON/OFF`) & In-Place Encrypt/Decrypt**: Tap the **`Encrypt: OFF/ON`** chip in the Drive toolbar before uploading, inside **⚡ Urgent Push**, inside Android **Share → TeleCloud**, or per Auto-Sync folder rule. Use the item menu (`⋮`) to **Encrypt / Decrypt** existing files later.
 - **Quick Delete & Multi-Select Bulk Delete**: Every list row, grid card, and preview viewer has a red **Delete** button. Tap **`Select`** to check multiple items and bulk-delete them (immediately purging Telegram message chunks too).
 - **Temp Cache & Free Up Phone Space**: Android uploads stream directly in `4 MB` chunks without making whole-file temporary copies. Use **`Settings → Device Temp Cache → Clear Now`** to purge viewer temp files, or **`Auto-Sync → Free Up Phone Space`** (dry-run verified against server SHA-256 hashes & Vault state before removing synced local phone files).
-- **Live Transfer Monitor, Pause/Halt & Scheduled Sync**: Watch real-time `↑/↓` transfer speeds, pause/resume/halt anytime, push urgent files over Mobile Data, and schedule daily/weekly backups in `Auto-Sync`.
+- **Live Transfer Monitor (`%`, Speed, Elapsed, ETA) & Scheduled Sync**: Watch real-time `%`, `↑/↓` speed, elapsed timer, and smoothed `ETA`, pause/resume/halt anytime, push urgent files over Mobile Data, and schedule daily/weekly backups in `Auto-Sync`.
+- **Deep Word Search & Highlight Video Clips**: Tap **`Index Docs`** in Drive to extract searchable words from PDF, Word, Excel, and Text files (plus image OCR when scanning with Gemini `gemini-4-hydrogen`). Use **`Select -> Clip`** (or **`People -> Clip`**) to build an MP4 highlight video reel directly on your phone.
 - **App Screen Lock**: Enable a 4–6 digit PIN + Fingerprint/Biometric unlock + auto-lock timeout in **`Settings`**.
 
 ### B. Family Multi-User Accounts (Isolated Workspaces)
 1. Admin opens **Family Users** (Web) or **`Settings → Family Multi-User Accounts`** (Android).
-2. Create an account (e.g., `sister` + password).
-3. Send her the APK / Windows ZIP download link, your server HTTPS URL, and her username/password. Her files, Telegram link, channel, Encryption Vault & 2FA, WebDAV mount, and shares are completely isolated from `admin`.
+2. Create an account (e.g., `sister` + password) and choose:
+   - **Use Host's Linked Telegram (Zero Setup)**: Family member can upload immediately using their own private channel on the host's linked Telegram while keeping their files, Vault, shares, and WebDAV mount isolated.
+   - **Own Telegram Account**: Family member links their own secondary Telegram API & account.
+3. Send her the APK / Windows ZIP download link, your server HTTPS URL, and her username/password.
 
 ### C. Password-Protected Public Share Links (`/s/:token`)
 Tap **Share** (`🔗`) on any file or folder:

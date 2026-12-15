@@ -252,6 +252,7 @@ function Upload-LargeFiles {
 
             $fs = [System.IO.File]::OpenRead($localPath)
             $buf = New-Object byte[] $chunkSize
+            $fileSw = [System.Diagnostics.Stopwatch]::StartNew()
             try {
                 [long]$offset = 0
                 $retries = 0
@@ -284,8 +285,13 @@ function Upload-LargeFiles {
                         $mbps = if ($sw.Elapsed.TotalSeconds -gt 0.05) { [Math]::Round(($read / 1MB) / $sw.Elapsed.TotalSeconds, 2) } else { 0 }
                         $offset += $read
                         $retries = 0
-                        $pct = [Math]::Round(($offset * 100.0) / [Math]::Max(1, $fi.Length))
-                        $lblStatus.Text = "Uploading $($fi.Name): $pct% ($mbps MB/s)"
+                        $pct = [Math]::Round(($offset * 100.0) / [Math]::Max(1, $fi.Length), 1)
+                        $elSec = [int][Math]::Floor($fileSw.Elapsed.TotalSeconds)
+                        $avgBps = if ($fileSw.Elapsed.TotalSeconds -gt 0.5) { $offset / $fileSw.Elapsed.TotalSeconds } else { 0 }
+                        $etaSec = if ($avgBps -gt 0 -and $fi.Length -gt $offset) { [int][Math]::Ceiling(($fi.Length - $offset) / $avgBps) } else { 0 }
+                        $elStr = [TimeSpan]::FromSeconds($elSec).ToString("mm\:ss")
+                        $etaStr = if ($etaSec -gt 0) { " | ETA ~" + [TimeSpan]::FromSeconds($etaSec).ToString("mm\:ss") } else { "" }
+                        $lblStatus.Text = "Uploading $($fi.Name): $pct% ($mbps MB/s) | $elStr$etaStr"
                         [System.Windows.Forms.Application]::DoEvents()
                     } catch {
                         if ($script:UploadHalted) { break }

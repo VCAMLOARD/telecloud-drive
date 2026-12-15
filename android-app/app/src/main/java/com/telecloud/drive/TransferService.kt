@@ -75,7 +75,11 @@ class TransferService : Service() {
         } else {
             "TeleCloud Drive Transfer"
         }
-        val content = "$pct% • $spd" + if (snap.queuedCount > 0) " • ${snap.queuedCount} queued" else ""
+        val elapsedStr = if (snap.startedAtMs > 0L) {
+            " • ${formatDurationCompact((System.currentTimeMillis() - snap.startedAtMs) / 1000L)}"
+        } else ""
+        val etaStr = if (snap.etaSeconds > 0L) " • ETA ~${formatDurationCompact(snap.etaSeconds)}" else ""
+        val content = "$pct% • $spd$elapsedStr$etaStr" + if (snap.queuedCount > 0) " • +${snap.queuedCount}" else ""
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(
                 if (snap.isDownload) android.R.drawable.stat_sys_download

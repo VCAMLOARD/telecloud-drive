@@ -79,6 +79,15 @@ function extOf(name) {
   return idx > 0 ? name.slice(idx + 1).toLowerCase() : '';
 }
 
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}h ${pad(m)}m` : `${pad(m)}:${pad(r)}`;
+}
+
 function iconFor(entry) {
   if (entry.type === 'dir') return entry.path === '/Encrypted' ? '🔐' : '📁';
   const ext = extOf(entry.name);
@@ -381,6 +390,13 @@ function renderEntries(entries) {
       metaEl.className = 'tile-meta';
       metaEl.textContent = (e.type === 'dir' ? 'Folder' : `${fmtBytes(e.size)} • ${new Date(e.mtime).toLocaleDateString()}`) + peopleHint;
       top.append(nameEl, metaEl);
+      if (e.matchSnippet) {
+        const snip = document.createElement('div');
+        snip.className = 'tile-meta';
+        snip.style.color = 'var(--accent)';
+        snip.textContent = e.matchSnippet;
+        top.appendChild(snip);
+      }
 
       const btns = document.createElement('div');
       btns.className = 'tile-btns';
@@ -459,7 +475,7 @@ function renderEntries(entries) {
 
     const meta = document.createElement('div');
     meta.className = 'file-meta';
-    meta.textContent = (e.type === 'dir' ? 'Folder' : `${fmtBytes(e.size)} • ${new Date(e.mtime).toLocaleDateString()}`) + peopleHint;
+    meta.textContent = (e.type === 'dir' ? 'Folder' : `${fmtBytes(e.size)} • ${new Date(e.mtime).toLocaleDateString()}`) + peopleHint + (e.matchSnippet ? ` • Match: ${e.matchSnippet}` : '');
 
     const btns = document.createElement('div');
     btns.className = 'row-btns';
@@ -662,8 +678,10 @@ async function processUploadQueue() {
       for (let off = 0; off < file.size; off += chunkSize) offsets.push(off);
       if (file.size === 0) offsets.push(0);
 
+      const uploadStartedAt = performance.now();
       let nextIdx = 0;
       let completedBytes = 0;
+      let smoothBps = 0;
       const laneLoaded = new Map();
       const laneBps = new Map();
 
@@ -672,11 +690,18 @@ async function processUploadQueue() {
         let totalBps = 0;
         for (const v of laneLoaded.values()) inFlight += v;
         for (const b of laneBps.values()) totalBps += b;
+        if (totalBps > 0) smoothBps = smoothBps > 0 ? smoothBps * 0.65 + totalBps * 0.35 : totalBps;
         const cur = Math.min(file.size, completedBytes + inFlight);
-        const p = file.size > 0 ? Math.min(100, Math.round((cur / file.size) * 100)) : 100;
-        pct.textContent = `${p}% (${fmtBytes(cur)})`;
-        fill.style.width = `${p}%`;
-        if (totalBps > 0) speedEl.textContent = `↑ ${fmtSpeed(totalBps)}`;
+        const pNum = file.size > 0 ? Math.min(100, (cur / file.size) * 100) : 100;
+        const elapsedSec = (performance.now() - uploadStartedAt) / 1000;
+        const avgBps = elapsedSec > 1 && cur > 0 ? cur / elapsedSec : smoothBps;
+        const effBps = smoothBps > 0 ? smoothBps : avgBps;
+        const etaSec = effBps > 0 && file.size > cur ? (file.size - cur) / effBps : 0;
+        const etaTxt = file.size > cur && effBps > 0 ? ` • ETA ~${fmtDuration(etaSec)}` : '';
+        pct.textContent = `${pNum.toFixed(1)}% (${fmtBytes(cur)}/${fmtBytes(file.size)})`;
+        queueMeta.textContent = `Elapsed ${fmtDuration(elapsedSec)}${etaTxt}` + (uploadQueue.length ? ` • Remaining in queue: ${uploadQueue.length}` : '');
+        fill.style.width = `${Math.round(pNum)}%`;
+        if (effBps > 0) speedEl.textContent = `↑ ${fmtSpeed(effBps)}`;
       };
 
       const runLane = async (laneId) => {
@@ -842,13 +867,27 @@ async function loadUsers() {
     const row = document.createElement('div');
     row.className = 'file-row';
     const left = document.createElement('div');
-    left.innerHTML = `<strong>👤 ${u.username}</strong> <span class="pill">${u.role}</span>`;
+    const modeLabel = u.username === 'admin' ? 'Host Admin' : (u.storageMode === 'shared' ? 'Shared Host Telegram' : 'Own Telegram');
+    left.innerHTML = `<strong>👤 ${u.username}</strong> <span class="pill">${u.role}</span> <span class="pill">${modeLabel}</span>`;
     const meta = document.createElement('div');
     meta.className = 'file-meta';
-    meta.textContent = `Telegram: ${u.tgAuthorized ? 'Linked' : 'Not linked'}${u.stats ? ` • ${u.stats.files} files (${fmtBytes(u.stats.bytes)})` : ''}`;
+    meta.textContent = `Telegram: ${u.tgAuthorized ? 'Ready' : 'Not linked'}${u.stats ? ` • ${u.stats.files} files (${fmtBytes(u.stats.bytes)})` : ''}`;
     const btns = document.createElement('div');
     btns.className = 'row-btns';
     if (u.username !== 'admin') {
+      const bMode = document.createElement('button');
+      bMode.textContent = u.storageMode === 'shared' ? 'Switch to Own TG' : 'Use Shared Host TG';
+      bMode.onclick = async () => {
+        const nextMode = u.storageMode === 'shared' ? 'own' : 'shared';
+        await api(`/api/admin/users/${encodeURIComponent(u.username)}/storage-mode`, {
+          method: 'POST',
+          json: { storageMode: nextMode },
+        });
+        toast(`${u.username} switched to ${nextMode} Telegram storage`);
+        await loadUsers();
+      };
+      btns.appendChild(bMode);
+
       const bDel = document.createElement('button');
       bDel.className = 'danger';
       bDel.textContent = 'Delete Account';
@@ -1353,7 +1392,15 @@ $('smtpUser').addEventListener('blur', () => {
   }
 });
 
-// Thumbnails & Gemini People AI
+// Thumbnails, Deep Doc Search & Gemini People AI
+$('deepSearchIndexBtn').onclick = async () => {
+  try {
+    const st = await api('/api/search/index', { method: 'POST', json: { force: false } });
+    const tot = st.state?.total || 0;
+    toast(tot ? `Indexing words inside ${tot} document(s) in background...` : `Search index up to date (${st.indexedCount} indexed).`);
+  } catch (err) { toast(err.message, 4500); }
+};
+
 $('genThumbsBtn').onclick = async () => {
   const candidates = currentEntries.filter((e) => e.type === 'file' && !e.hasThumb && (IMAGE_EXTS.has(extOf(e.name)) || VIDEO_EXTS.has(extOf(e.name))));
   if (!candidates.length) return toast('All photos & videos in this folder already have thumbnails!');
@@ -1678,13 +1725,14 @@ $('changePassBtn').onclick = async () => {
 
 $('createUserBtn').onclick = async () => {
   try {
+    const storageMode = $('newUserSharedTg')?.checked ? 'shared' : 'own';
     await api('/api/admin/users', {
       method: 'POST',
-      json: { username: $('newUserName').value.trim(), password: $('newUserPass').value },
+      json: { username: $('newUserName').value.trim(), password: $('newUserPass').value, storageMode },
     });
     $('newUserName').value = '';
     $('newUserPass').value = '';
-    toast('Family account created!');
+    toast(`Family account created (${storageMode === 'shared' ? 'Shared Host Telegram' : 'Own Telegram'})!`);
     await loadUsers();
   } catch (err) { toast(err.message, 5000); }
 };

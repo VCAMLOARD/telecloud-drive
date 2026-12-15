@@ -41,6 +41,7 @@ class TelegramStorage {
     this.meInfo = null;
     this.channelInfo = null;
     this.quotaPausedUntil = 0;
+    this._sharedSource = null;
     this._senderLocks = new Map();
     if (this.apiId && this.apiHash) {
       this._initClient(session || '');
@@ -60,7 +61,33 @@ class TelegramStorage {
     this.client.setLogLevel('error');
   }
 
+  attachSharedSource(adminStorage) {
+    this._sharedSource = adminStorage;
+    this.apiId = adminStorage.apiId;
+    this.apiHash = adminStorage.apiHash;
+    this.client = adminStorage.client;
+    this.connected = adminStorage.connected;
+    this.authorized = Boolean(adminStorage.authorized);
+    this.meInfo = adminStorage.meInfo;
+  }
+
+  detachSharedSource(cfg = {}) {
+    this._sharedSource = null;
+    this.peer = null;
+    this.channelInfo = null;
+    this.authorized = false;
+    this.meInfo = null;
+    this.apiId = Number(cfg.tgApiId || 0);
+    this.apiHash = String(cfg.tgApiHash || '');
+    if (this.apiId && this.apiHash) {
+      this._initClient(cfg.tgSession || '');
+    } else {
+      this.client = null;
+    }
+  }
+
   hasCredentials() {
+    if (this._sharedSource) return this._sharedSource.hasCredentials();
     return Boolean(this.apiId && this.apiHash && this.client);
   }
 
@@ -110,10 +137,17 @@ class TelegramStorage {
   }
 
   sessionString() {
+    if (this._sharedSource) return '';
     return this.client ? this.client.session.save() : '';
   }
 
   async connect() {
+    if (this._sharedSource) {
+      const ok = await this._sharedSource.connect();
+      this.client = this._sharedSource.client;
+      this.connected = this._sharedSource.connected;
+      return ok;
+    }
     if (!this.client) return false;
     if (!this.client.connected) {
       await this.client.connect();
@@ -123,6 +157,7 @@ class TelegramStorage {
   }
 
   async _acquireSender(dcId) {
+    if (this._sharedSource) return this._sharedSource._acquireSender(dcId);
     const key = dcId || 0;
     const prev = this._senderLocks.get(key) || Promise.resolve();
     let release;
@@ -137,6 +172,13 @@ class TelegramStorage {
   }
 
   async checkAuthorized() {
+    if (this._sharedSource) {
+      const ok = await this._sharedSource.checkAuthorized();
+      this.client = this._sharedSource.client;
+      this.authorized = Boolean(ok);
+      this.meInfo = this._sharedSource.meInfo;
+      return this.authorized;
+    }
     if (!this.client) return false;
     try {
       await this.connect();
@@ -337,6 +379,59 @@ class TelegramStorage {
     this.channelInfo = null;
     this._msgCache.clear();
     this._chunkLru.clear();
+  }
+
+  async ensureSharedChannel(saved, familyUsername) {
+    if (!this.authorized || !this.client) return null;
+    if (saved && saved.id && saved.hash) {
+      this.peer = new Api.InputPeerChannel({
+        channelId: bigInt(saved.id),
+        accessHash: bigInt(saved.hash),
+      });
+      try {
+        await this.client.invoke(new Api.channels.GetChannels({
+          id: [new Api.InputChannel({ channelId: bigInt(saved.id), accessHash: bigInt(saved.hash) })],
+        }));
+        this.channelInfo = { ...saved, created: false };
+        return this.channelInfo;
+      } catch {
+        this.peer = null;
+      }
+    }
+    const wantTitle = `${CHANNEL_TITLE} (${familyUsername})`;
+    const wantMark = `${CHANNEL_MARK}:${familyUsername}`;
+    for await (const d of this.client.iterDialogs({ limit: 300 })) {
+      const ent = d.entity;
+      if (ent instanceof Api.Channel && ent.creator && ent.title === wantTitle) {
+        try {
+          const full = await this.client.invoke(new Api.channels.GetFullChannel({ channel: ent }));
+          if ((full.fullChat.about || '').includes(wantMark)) {
+            this.peer = new Api.InputPeerChannel({ channelId: ent.id, accessHash: ent.accessHash });
+            this.channelInfo = { id: ent.id.toString(), hash: ent.accessHash.toString(), title: ent.title, created: false };
+            return this.channelInfo;
+          }
+        } catch {}
+      }
+    }
+    try {
+      const res = await this.client.invoke(new Api.channels.CreateChannel({
+        title: wantTitle,
+        about: `TeleCloud Drive private storage for ${familyUsername}. ${wantMark}`,
+        broadcast: true,
+      }));
+      const ch = res.chats.find((c) => c instanceof Api.Channel);
+      this.peer = new Api.InputPeerChannel({ channelId: ch.id, accessHash: ch.accessHash });
+      this.channelInfo = { id: ch.id.toString(), hash: ch.accessHash.toString(), title: ch.title, created: true };
+      return this.channelInfo;
+    } catch (e) {
+      if (this._sharedSource && this._sharedSource.peer && this._sharedSource.channelInfo) {
+        this.log('Family channel create fallback to host channel:', e.message);
+        this.peer = this._sharedSource.peer;
+        this.channelInfo = { ...this._sharedSource.channelInfo, sharedFallback: true };
+        return this.channelInfo;
+      }
+      throw e;
+    }
   }
 
   async ensureChannel(saved) {
@@ -907,6 +1002,7 @@ class TelegramStorage {
   }
 
   async disconnect() {
+    if (this._sharedSource) return;
     this.cancelQrLogin();
     try {
       if (this.client) await this.client.disconnect();

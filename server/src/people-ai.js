@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const { keyOf, norm } = require('./index-store');
 const { detectImageMime } = require('./thumbs');
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 const MEDIA_EXTS = new Set([
   '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic', '.avif',
   '.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.3gp',
@@ -23,13 +23,14 @@ function maskKey(k) {
 }
 
 class PeopleAiStore {
-  constructor({ dataDir, index, storage, thumbs, log }) {
+  constructor({ dataDir, index, storage, thumbs, onMediaAnalyzed = null, log }) {
     this.dataDir = dataDir;
     this.file = path.join(dataDir, 'people.json');
     this.avatarsDir = path.join(dataDir, 'people-avatars');
     this.index = index;
     this.storage = storage;
     this.thumbs = thumbs;
+    this.onMediaAnalyzed = onMediaAnalyzed;
     this.log = log || (() => {});
     this.data = {
       geminiApiKey: '',
@@ -54,7 +55,11 @@ class PeopleAiStore {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (raw && typeof raw === 'object') {
         this.data.geminiApiKey = String(raw.geminiApiKey || '');
-        this.data.model = String(raw.model || DEFAULT_GEMINI_MODEL);
+        let loadedModel = String(raw.model || DEFAULT_GEMINI_MODEL);
+        if (loadedModel === 'gemini-3.8-flash' || loadedModel === 'gemini-3-flash-preview') {
+          loadedModel = DEFAULT_GEMINI_MODEL;
+        }
+        this.data.model = loadedModel;
         this.data.nextPersonNum = Number(raw.nextPersonNum || 1);
         this.data.people = raw.people && typeof raw.people === 'object' ? raw.people : {};
         this.data.media = raw.media && typeof raw.media === 'object' ? raw.media : {};
@@ -365,12 +370,12 @@ class PeopleAiStore {
     }
 
     const promptText = [
-      'Analyze the TARGET image below and detect all clearly visible human faces/people.',
+      'Analyze the TARGET image below and detect: (1) all clearly visible human faces/people, (2) any readable printed/handwritten text (OCR), and (3) short scene/object tags.',
       catalogDesc.length
         ? `Known people catalog:\n${catalogDesc.join('\n')}\nMatch a detected person to a known person id ONLY when clearly the same person; otherwise set matchedPersonId to null.`
         : 'No known people yet; set matchedPersonId to null for each detected person.',
-      'Return JSON matching: {"people":[{"matchedPersonId":string|null,"labelHint":string,"box":[ymin,xmin,ymax,xmax]}]}',
-      'Coordinates must be integers 0..1000 around the face/head. Return {"people":[]} if no person is visible.',
+      'Return JSON matching: {"people":[{"matchedPersonId":string|null,"labelHint":string,"box":[ymin,xmin,ymax,xmax]}],"ocrText":string,"tags":string[]}',
+      'Coordinates must be integers 0..1000 around the face/head. Return empty people array if no person is visible.',
     ].join('\n\n');
 
     parts.push({ text: `${promptText}\n\nTARGET image (${path.basename(p)}):` });
@@ -447,6 +452,11 @@ class PeopleAiStore {
       detections,
     };
     this._save();
+    if (this.onMediaAnalyzed) {
+      const ocrText = String(parsed.ocrText || '').trim();
+      const tags = Array.isArray(parsed.tags) ? parsed.tags.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      try { this.onMediaAnalyzed(p, node, { ocrText, tags }); } catch {}
+    }
     return this.getFilePeople(p);
   }
 
