@@ -46,8 +46,9 @@ if (Test-Path $SrcIco) {
     Copy-Item -Path $SrcIco -Destination $AppIco -Force -ErrorAction SilentlyContinue
 }
 
-try {
-    Add-Type -TypeDefinition @"
+if (-not ("TeleCloudShell" -as [type])) {
+    try {
+        Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class TeleCloudShell {
@@ -55,9 +56,12 @@ public static class TeleCloudShell {
     public static extern void SHChangeNotify(int wEventId, int uFlags, IntPtr dwItem1, IntPtr dwItem2);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     public static extern void SHChangeNotify(int wEventId, int uFlags, string dwItem1, IntPtr dwItem2);
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    public static extern int WNetCancelConnection2(string lpName, int dwFlags, bool fForce);
 }
 "@ -ErrorAction SilentlyContinue
-} catch {}
+    } catch {}
+}
 
 function Refresh-ShellDrive([string]$drive, [bool]$added) {
     try {
@@ -71,26 +75,64 @@ function Refresh-ShellDrive([string]$drive, [bool]$added) {
     } catch {}
 }
 
+function Clear-GhostNetworkDrive([string]$drive) {
+    $foundGhost = $false
+    $drv = $drive.TrimEnd('\')
+    $letter = $drv.TrimEnd(':').ToUpper()
+    try {
+        if ([TeleCloudShell]::WNetCancelConnection2($drv, 1, $true) -eq 0) { $foundGhost = $true }
+    } catch {}
+    try { cmd /c "net use $drv /delete /y >nul 2>&1" } catch {}
+    $netReg = "HKCU:\Network\$letter"
+    if (Test-Path $netReg) {
+        $foundGhost = $true
+        Remove-Item -Path $netReg -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $mpRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2"
+    if (Test-Path $mpRoot) {
+        Get-ChildItem -Path $mpRoot -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.PSChildName -eq $letter -or $_.PSChildName -like "##server#*" -or $_.PSChildName -like "*TeleCloud*") {
+                if ($_.PSChildName -like "##server#*") { $foundGhost = $true }
+                Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return $foundGhost
+}
+
+function Restart-WindowsExplorerShell {
+    try {
+        Stop-Process -Name "explorer" -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 700
+        Start-Process "explorer.exe"
+    } catch {}
+}
+
 function Set-DriveIcon([string]$drive, [string]$label) {
     $letter = $drive.TrimEnd(':', '\').ToUpper()
-    $baseKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
-    try {
-        New-Item -Path "$baseKey\DefaultLabel" -Force | Out-Null
-        Set-ItemProperty -Path "$baseKey\DefaultLabel" -Name "(Default)" -Value $label
-        if (Test-Path $AppIco) {
-            New-Item -Path "$baseKey\DefaultIcon" -Force | Out-Null
-            Set-ItemProperty -Path "$baseKey\DefaultIcon" -Name "(Default)" -Value "$AppIco,0"
-        }
-    } catch {}
+    $iconVal = "`"$AppIco`",0"
+    foreach ($hive in @("HKCU:\Software", "HKLM:\SOFTWARE")) {
+        $baseKey = "$hive\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+        try {
+            New-Item -Path "$baseKey\DefaultLabel" -Force -ErrorAction Stop | Out-Null
+            Set-ItemProperty -Path "$baseKey\DefaultLabel" -Name "(Default)" -Value $label -ErrorAction Stop
+            if (Test-Path $AppIco) {
+                New-Item -Path "$baseKey\DefaultIcon" -Force -ErrorAction Stop | Out-Null
+                Set-ItemProperty -Path "$baseKey\DefaultIcon" -Name "(Default)" -Value $iconVal -ErrorAction Stop
+            }
+        } catch {}
+    }
     Refresh-ShellDrive $drive $true
 }
 
 function Remove-DriveIcon([string]$drive) {
     $letter = $drive.TrimEnd(':', '\').ToUpper()
-    $baseKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
-    try {
-        if (Test-Path $baseKey) { Remove-Item -Path $baseKey -Recurse -Force -ErrorAction SilentlyContinue }
-    } catch {}
+    foreach ($hive in @("HKCU:\Software", "HKLM:\SOFTWARE")) {
+        $baseKey = "$hive\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+        try {
+            if (Test-Path $baseKey) { Remove-Item -Path $baseKey -Recurse -Force -ErrorAction SilentlyContinue }
+        } catch {}
+    }
     Refresh-ShellDrive $drive $false
 }
 
@@ -274,8 +316,9 @@ function Mount-Drive {
         Update-Log "Status check note: $($_.Exception.Message)"
     }
 
-    # Clean any stale mapped drive from older versions so drive mounts cleanly as a fixed volume
-    try { cmd /c "net use $drive /delete /y >nul 2>&1" } catch {}
+    # Purge any old disconnected Network Drive / \\server mapping from earlier versions
+    $hadGhost = Clear-GhostNetworkDrive $drive
+    if ($hadGhost) { Update-Log "Cleared stale Network Drive registry mapping on $drive." }
 
     if (Test-Path $RcloneLog) { Remove-Item $RcloneLog -Force -ErrorAction SilentlyContinue }
     $args = @(
@@ -326,6 +369,17 @@ function Mount-Drive {
         Update-Log "Mounted cleanly at $drive\ (Fixed Local Drive with custom icon)"
         $lblStatus.Text = "Status: Mounted on $drive"
         $lblStatus.ForeColor = [System.Drawing.Color]::LightGreen
+        if ($hadGhost) {
+            $refAns = [System.Windows.Forms.MessageBox]::Show(
+                "Removed an old disconnected Network Drive entry on $drive from an earlier version.`r`nRefresh Windows Explorer now so the red X disappears and the new drive icon appears under 'Devices and drives'?",
+                "TeleCloud Drive", "YesNo", "Information"
+            )
+            if ($refAns -eq "Yes") {
+                Restart-WindowsExplorerShell
+                Start-Sleep -Milliseconds 400
+                Set-DriveIcon $drive "TeleCloud Drive"
+            }
+        }
     }
 }
 
@@ -341,7 +395,7 @@ function Unmount-Drive {
             try { $script:MountProc.Kill(); $script:MountProc.WaitForExit(2000) | Out-Null } catch {}
         }
     }
-    try { cmd /c "net use $drv /delete /y >nul 2>&1" } catch {}
+    Clear-GhostNetworkDrive $drv | Out-Null
     Remove-DriveIcon $drv
     $script:MountProc = $null
     $script:MountedDrive = $null
@@ -771,6 +825,12 @@ $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $trayMenu.Items.Add("Show Window", $null, { $form.Show(); $form.WindowState = "Normal" }) | Out-Null
 $trayMenu.Items.Add("Mount Drive", $null, { Mount-Drive }) | Out-Null
 $trayMenu.Items.Add("Unmount Drive", $null, { Unmount-Drive }) | Out-Null
+$trayMenu.Items.Add("Refresh Explorer Drive Icon", $null, {
+    $drv = $cmbDrive.SelectedItem.ToString()
+    if (Clear-GhostNetworkDrive $drv) { Update-Log "Cleared stale network mapping on $drv." }
+    Set-DriveIcon $drv "TeleCloud Drive"
+    Restart-WindowsExplorerShell
+}) | Out-Null
 $trayMenu.Items.Add("Exit TeleCloud", $null, { $script:AllowClose = $true; Unmount-Drive; $tray.Visible = $false; $form.Close() }) | Out-Null
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
@@ -789,6 +849,9 @@ $form.Add_FormClosing({
     }
 })
 
+if ($saved.autoMount) {
+    try { Update-StartupShortcut $true } catch {}
+}
 if ($args -contains "--automount" -and $saved.serverUrl -and $saved.passEnc) {
     $form.Add_Shown({ Mount-Drive; $form.Hide() })
 }
