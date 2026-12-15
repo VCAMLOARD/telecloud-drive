@@ -153,7 +153,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.6',
+      version: '1.5.7',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -636,6 +636,7 @@ async function handleApi(req, res, u) {
     const buf = await readBinaryBody(req, 512 * 1024);
     const encrypted = Boolean(node.encrypted || (node.parts || []).some((pt) => pt.cx));
     const saved = thumbs.put(p, buf, { encrypted, masterKey: storage.masterKey });
+    peopleAi.enqueueAutoScan(p);
     return sendJson(res, 200, saved);
   }
 
@@ -1181,7 +1182,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.6 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.7 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 
   if (DIRECT_HTTPS_DOMAIN) {

@@ -307,6 +307,7 @@ object TransferManager {
                 fun scanDir(dir: DocumentFile, relPrefix: String) {
                     for (child in dir.listFiles()) {
                         val childName = child.name ?: continue
+                        if (childName.startsWith(".trashed-") || childName.startsWith(".pending-")) continue
                         val rel = if (relPrefix.isEmpty()) childName else "$relPrefix/$childName"
                         if (child.isDirectory) {
                             if (rule.includeSubfolders) scanDir(child, rel)
@@ -1052,6 +1053,7 @@ object TransferManager {
                 fun scanDir(dir: DocumentFile, relPrefix: String) {
                     for (child in dir.listFiles()) {
                         val childName = child.name ?: continue
+                        if (childName.startsWith(".trashed-") || childName.startsWith(".pending-")) continue
                         val rel = if (relPrefix.isEmpty()) childName else "$relPrefix/$childName"
                         if (child.isDirectory) {
                             if (rule.includeSubfolders) scanDir(child, rel)

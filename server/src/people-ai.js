@@ -2,11 +2,47 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
 const { keyOf, norm } = require('./index-store');
 const { detectImageMime } = require('./thumbs');
 const { isSearchableDoc, extractTextFromBuffer } = require('./content-search');
 
-const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+function httpsPostJsonIpv4(urlStr, headers, bodyObj, timeoutMs = 45000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const payload = JSON.stringify(bodyObj);
+    const req = https.request({
+      hostname: u.hostname,
+      port: u.port || 443,
+      path: u.pathname + u.search,
+      method: 'POST',
+      family: 4,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = {};
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode || 500, ok: res.statusCode >= 200 && res.statusCode < 300, json, text });
+      });
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(Object.assign(new Error('Gemini API request timed out'), { status: 504 }));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
 const AESTHETIC_MOODS = [
   'Warm golden-hour lo-fi acoustic chill beats with soft vinyl texture and nostalgic piano',
   'Dreamy sunlit indie folk guitar & gentle glockenspiel for warm family memories',
@@ -57,6 +93,8 @@ class PeopleAiStore {
       lastError: '',
       finishedAt: 0,
     };
+    this._autoQueue = [];
+    this._autoRunning = false;
     this._load();
   }
 
@@ -358,6 +396,47 @@ class PeopleAiStore {
     return null;
   }
 
+  async _geminiGenerateContent(parts, generationConfig = {}, timeoutMs = 45000) {
+    const primary = this.data.model || DEFAULT_GEMINI_MODEL;
+    const models = primary === FALLBACK_GEMINI_MODEL ? [primary] : [primary, FALLBACK_GEMINI_MODEL];
+    let lastErr = null;
+    for (const model of models) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
+      const resp = await httpsPostJsonIpv4(url, {}, {
+        contents: [{ role: 'user', parts }],
+        generationConfig,
+      }, timeoutMs);
+      if (resp.ok) return { raw: resp.json, model };
+      const msg = resp.json?.error?.message || `Gemini API HTTP ${resp.status}`;
+      lastErr = Object.assign(new Error(msg), { status: resp.status });
+      if (![404, 429, 503, 504].includes(resp.status)) throw lastErr;
+    }
+    throw lastErr || new Error('Gemini API request failed');
+  }
+
+  enqueueAutoScan(filePath) {
+    if (this.data.enabled === false || !this.data.geminiApiKey) return;
+    const p = norm(filePath);
+    if (!isAiMediaFile(p) || path.basename(p).startsWith('.trashed-')) return;
+    if (this.data.media[keyOf(p)]) return;
+    if (!this._autoQueue.includes(p)) this._autoQueue.push(p);
+    if (this._autoRunning || this.scanState.running) return;
+    this._autoRunning = true;
+    (async () => {
+      while (this._autoQueue.length) {
+        if (this.data.enabled === false || !this.data.geminiApiKey) break;
+        const target = this._autoQueue.shift();
+        if (this.data.media[keyOf(target)]) continue;
+        try {
+          await this.scanFile(target);
+        } catch {}
+        await new Promise((r) => setTimeout(r, 700));
+      }
+    })().finally(() => {
+      this._autoRunning = false;
+    });
+  }
+
   async scanFile(filePath) {
     this._requireAiReady();
     const p = norm(filePath);
@@ -403,25 +482,10 @@ class PeopleAiStore {
     parts.push({ text: `${promptText}\n\nTARGET image (${path.basename(p)}):` });
     parts.push({ inlineData: { mimeType: img.mime, data: img.buf.toString('base64') } });
 
-    const model = this.data.model || DEFAULT_GEMINI_MODEL;
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
-
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.1,
-        },
-      }),
+    const { raw, model } = await this._geminiGenerateContent(parts, {
+      responseMimeType: 'application/json',
+      temperature: 0.1,
     });
-    const raw = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      const msg = raw?.error?.message || `Gemini API HTTP ${resp.status}`;
-      throw Object.assign(new Error(msg), { status: resp.status });
-    }
 
     const textOut = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
     let parsed;
@@ -497,6 +561,7 @@ class PeopleAiStore {
     } else {
       for (const node of this.index.nodes.values()) {
         if (node.type !== 'file' || !isAiMediaFile(node.path)) continue;
+        if (path.basename(node.path).startsWith('.trashed-')) continue;
         if (node.encrypted && !this.storage.masterKey) continue;
         if (!force && this.data.media[keyOf(node.path)]) continue;
         if (!this.thumbs.has(node.path) && !(node.size <= 3 * 1024 * 1024 && /\.(jpe?g|png|webp)$/i.test(node.path))) continue;
@@ -579,26 +644,13 @@ class PeopleAiStore {
       throw Object.assign(new Error('Ask Gemini supports documents (PDF, Word, Excel, Text) and media thumbnails.'), { status: 400 });
     }
 
-    const model = this.data.model || DEFAULT_GEMINI_MODEL;
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts }],
-        generationConfig: { temperature: 0.2 },
-      }),
-    });
-    const raw = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw Object.assign(new Error(raw?.error?.message || `Gemini API HTTP ${resp.status}`), { status: resp.status });
+    const { raw, model } = await this._geminiGenerateContent(parts, { temperature: 0.2 });
     const answer = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('').trim() || 'No response returned.';
     return { path: p, answer, model };
   }
 
   async aiSearchRank(query, candidates = []) {
     if (this.data.enabled === false || !this.data.geminiApiKey || !candidates.length) return [];
-    const model = this.data.model || DEFAULT_GEMINI_MODEL;
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
     const compact = candidates.slice(0, 80).map((c) => ({
       path: c.path,
       name: c.name,
@@ -612,18 +664,12 @@ class PeopleAiStore {
       JSON.stringify(compact),
     ].join('\n');
 
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
-      }),
-    });
-    if (!resp.ok) return [];
-    const raw = await resp.json().catch(() => ({}));
-    const txt = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
     try {
+      const { raw } = await this._geminiGenerateContent([{ text: prompt }], {
+        responseMimeType: 'application/json',
+        temperature: 0.1,
+      }, 20000);
+      const txt = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
       const parsed = JSON.parse(txt);
       return Array.isArray(parsed.matches) ? parsed.matches : [];
     } catch {
@@ -647,8 +693,6 @@ class PeopleAiStore {
         source: 'preset',
       };
     }
-    const model = this.data.model || DEFAULT_GEMINI_MODEL;
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
     const prompt = [
       `Write short, poetic, singable highlight-video song lyrics (~${Math.max(4, Math.min(10, Math.round(durationSec / 3)))} short lines) matching this mood/feel: "${chosenMood}".`,
       title ? `Video Title: ${title}` : '',
@@ -656,16 +700,10 @@ class PeopleAiStore {
       'Return JSON: {"moodPrompt":string,"lyrics":string} where moodPrompt describes instruments/tempo/feel cleanly and lyrics uses newline breaks.',
     ].filter(Boolean).join('\n');
 
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: 'application/json', temperature: 0.7 },
-      }),
+    const { raw, model } = await this._geminiGenerateContent([{ text: prompt }], {
+      responseMimeType: 'application/json',
+      temperature: 0.7,
     });
-    const raw = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw Object.assign(new Error(raw?.error?.message || `Gemini API HTTP ${resp.status}`), { status: resp.status });
     const txt = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
     try {
       const parsed = JSON.parse(txt);
@@ -686,19 +724,13 @@ class PeopleAiStore {
       ? `${chosenMood}\n\nLyrics to inspire/sing gently:\n${String(lyrics).trim()}`
       : `${chosenMood}, clean instrumental aesthetic soundtrack, warm mix, no abrupt cutoffs`;
 
-    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': this.data.geminiApiKey,
-      },
-      body: JSON.stringify({
-        model: 'lyria-3.5',
-        input: fullPrompt,
-        response_modalities: ['audio'],
-      }),
-    });
-    const raw = await resp.json().catch(() => ({}));
+    const resp = await httpsPostJsonIpv4(
+      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      { 'x-goog-api-key': this.data.geminiApiKey },
+      { model: 'lyria-3.5', input: fullPrompt, response_modalities: ['audio'] },
+      90000,
+    );
+    const raw = resp.json || {};
     if (!resp.ok) {
       throw Object.assign(new Error(raw?.error?.message || raw?.message || `Lyria Music HTTP ${resp.status}`), { status: resp.status });
     }

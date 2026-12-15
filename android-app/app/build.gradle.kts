@@ -11,8 +11,8 @@ android {
         applicationId = "com.telecloud.drive"
         minSdk = 24
         targetSdk = 34
-        versionCode = 13
-        versionName = "1.5.6"
+        versionCode = 14
+        versionName = "1.5.7"
     }
 
     signingConfigs {

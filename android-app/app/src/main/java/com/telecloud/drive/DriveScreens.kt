@@ -122,6 +122,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -775,6 +776,13 @@ fun DriveExplorerTab(
                     }
                 }
             }
+            IconButton(onClick = { showPeopleManager = true; reloadPeople() }) {
+                Icon(
+                    Icons.Default.Face,
+                    contentDescription = "Sort by Face / People",
+                    tint = if (activePersonId != null) Color(0xFF38BDF8) else Color(0xFFE2E8F0)
+                )
+            }
             IconButton(onClick = { showTopTransferActivity = true }) {
                 Icon(
                     Icons.Default.SwapVert,
@@ -991,6 +999,19 @@ fun DriveExplorerTab(
                         label = { Text("${person.name} (${person.count})") }
                     )
                 }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = false,
+                    onClick = { showPeopleManager = true; reloadPeople() },
+                    leadingIcon = { Icon(Icons.Default.Face, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color(0xFF38BDF8)) },
+                    label = { Text("Sort by Face (Gemini AI Scan)") }
+                )
             }
         }
 
@@ -1418,25 +1439,68 @@ fun DriveExplorerTab(
             var renameTarget by remember { mutableStateOf<PersonSummary?>(null) }
             var renameInput by remember { mutableStateOf("") }
             var mergeSource by remember { mutableStateOf<PersonSummary?>(null) }
+            var aiLiveStatus by remember { mutableStateOf<AiStatus?>(null) }
+
+            LaunchedEffect(showPeopleManager) {
+                while (showPeopleManager) {
+                    try {
+                        val st = withContext(Dispatchers.IO) { api.getAiStatus() }
+                        aiLiveStatus = st
+                        val (ppl, _) = withContext(Dispatchers.IO) { api.getPeople(null) }
+                        peopleList = ppl
+                    } catch (_: Exception) {}
+                    delay(2500)
+                }
+            }
+
             AlertDialog(
                 onDismissRequest = { showPeopleManager = false },
                 title = { Text("People & Gemini Face Grouping") },
                 text = {
                     Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(modifier = Modifier.fillMaxWidth(), onClick = {
-                            scope.launch {
-                                try {
-                                    val st = withContext(Dispatchers.IO) { api.startAiScan(false) }
-                                    onNotify("Scanning ${st.scanTotal} media item(s) with Gemini AI...")
-                                } catch (e: Exception) { onNotify(e.message ?: "Set Gemini API Key in Settings first") }
+                        Button(
+                            enabled = aiLiveStatus?.scanRunning != true,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                scope.launch {
+                                    try {
+                                        val st = withContext(Dispatchers.IO) { api.startAiScan(false) }
+                                        aiLiveStatus = st
+                                        onNotify(
+                                            if (st.scanTotal > 0) "Scanning ${st.scanTotal} photo/video(s) with Gemini..."
+                                            else "All cached media already scanned (${st.scannedFilesCount} checked)"
+                                        )
+                                    } catch (e: Exception) { onNotify(e.message ?: "Set Gemini API Key in Settings first") }
+                                }
                             }
-                        }) {
+                        ) {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
-                            Text("Scan Cached Thumbnails with Gemini")
+                            Text(
+                                if (aiLiveStatus?.scanRunning == true) "Scanning ${aiLiveStatus?.scanDone ?: 0}/${aiLiveStatus?.scanTotal ?: 0}..."
+                                else "Scan Media for Faces with Gemini"
+                            )
+                        }
+                        aiLiveStatus?.let { st ->
+                            Text(
+                                when {
+                                    st.scanRunning -> "Scanning (${st.scanDone}/${st.scanTotal}): ${st.scanCurrentPath.substringAfterLast('/')}"
+                                    !st.hasKey -> "Gemini API key not configured on server yet (Settings → Gemini AI)."
+                                    !st.enabled -> "Gemini AI access is turned OFF (Settings → Gemini AI)."
+                                    else -> "Model: ${st.model} • ${st.scannedFilesCount} scanned • ${st.personCount} person(s)"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (st.scanRunning) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+                            )
+                            if (st.scanLastError.isNotBlank()) {
+                                Text("Note: ${st.scanLastError}", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFCA5A5))
+                            }
+                        }
+                        if (serverStatus?.vaultEnabled == true && serverStatus?.vaultUnlocked != true) {
+                            Text("Tip: Unlock Vault in Vault & 2FA tab so encrypted photos/thumbnails can also be scanned.", style = MaterialTheme.typography.bodySmall, color = Color(0xFFFBBF24))
                         }
                         if (peopleList.isEmpty()) {
-                            Text("No people recognized yet. Generate Thumbnails, set your Gemini API key in Settings, and tap Scan.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            Text("No faces grouped yet. Tap Scan above after uploading photos/videos (or unlock Vault for encrypted files).", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                         } else {
                             peopleList.forEach { p ->
                                 Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))) {

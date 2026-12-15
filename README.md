@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.6)
+# TeleCloud Drive (v1.5.7)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,11 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.6
+## What's New in v1.5.7
+- **Reliable IPv4 Gemini AI & Automatic Face Scan on New Uploads (`people-ai.js`, `server.js`)**: Uses IPv4 (`family: 4`) HTTPS with `45s` timeout + automatic `gemini-3.5-flash-lite` fallback on `503` spikes so face scanning never stalls on unrouted VM IPv6; automatically queues newly uploaded thumbnails for face detection in the background.
+- **Visible `👤 Faces` Top-Bar & Drive Filter + Live Scan Progress (`DriveScreens.kt`)**: Adds a permanent face-filter icon in the Drive top bar, an explicit `"Sort by Face (Gemini AI Scan)"` chip even before the first scan, live scan counters inside the People dialog, and ignores Android `.trashed-*` gallery trash during sync & scan.
+
+## Highlights from v1.5.6
 - **Always-Visible Upload Status & Full Transfer Queue / Activity Viewer (`LiveTransferBanner`, `TransferActivityDialog`)**:
   - `LiveTransferBanner()` now always displays clear status across all tabs (even when idle: `"Idle — Nothing uploading right now"`), shows the **exact filename + destination path (`→ /folder`)** when active, and opens a full **Transfers & Queue Dialog** showing active transfer, every upcoming queued file, and timestamped recent uploads/errors.
   - Background/scheduled folder auto-sync (`runFolderSyncPass`) now reports live file/folder progress into `TransferManager.state` too, plus a permanent **`↕` Transfers** icon button sits in the Drive top bar.
