@@ -49,6 +49,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
@@ -416,8 +418,9 @@ fun DriveExplorerTab(
 
     var confirmDeletePaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var activeActionEntry by remember { mutableStateOf<DriveEntry?>(null) }
-    var moveEntry by remember { mutableStateOf<DriveEntry?>(null) }
-    var moveDestPath by remember { mutableStateOf("") }
+    var moveTargets by remember { mutableStateOf<List<DriveEntry>>(emptyList()) }
+    var renameTargetEntry by remember { mutableStateOf<DriveEntry?>(null) }
+    var renameEntryInput by remember { mutableStateOf("") }
     var shareEntry by remember { mutableStateOf<DriveEntry?>(null) }
     var showSharesManager by remember { mutableStateOf(false) }
     var activeShares by remember { mutableStateOf<List<ShareLink>>(emptyList()) }
@@ -671,6 +674,15 @@ fun DriveExplorerTab(
                         Spacer(Modifier.width(4.dp))
                         Text("Clip (${clipEligible.size})")
                     }
+                }
+                OutlinedButton(
+                    onClick = {
+                        moveTargets = entries.filter { it.path in selectedPaths && it.path != "/Encrypted" }
+                    }
+                ) {
+                    Icon(Icons.Default.DriveFileMove, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Move (${selectedPaths.size})")
                 }
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
@@ -1135,12 +1147,24 @@ fun DriveExplorerTab(
                             activeActionEntry = null
                             shareEntry = entry
                         }) { Text("Share Link (Password / View-Only)") }
-                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
-                            activeActionEntry = null
-                            moveDestPath = entry.path
-                            moveEntry = entry
-                        }) { Text("Move / Rename") }
                         if (entry.path != "/Encrypted") {
+                            OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                                activeActionEntry = null
+                                moveTargets = listOf(entry)
+                            }) {
+                                Icon(Icons.Default.DriveFileMove, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Move to Folder...")
+                            }
+                            OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                                activeActionEntry = null
+                                renameEntryInput = entry.name
+                                renameTargetEntry = entry
+                            }) {
+                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Rename")
+                            }
                             OutlinedButton(
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
@@ -1308,29 +1332,181 @@ fun DriveExplorerTab(
             }
         }
 
-        moveEntry?.let { entry ->
+        renameTargetEntry?.let { entry ->
             AlertDialog(
-                onDismissRequest = { moveEntry = null },
-                title = { Text("Move / Rename") },
+                onDismissRequest = { renameTargetEntry = null },
+                title = { Text("Rename ${if (entry.isDir) "Folder" else "File"}") },
                 text = {
                     OutlinedTextField(
-                        value = moveDestPath,
-                        onValueChange = { moveDestPath = it },
-                        label = { Text("Destination full path") },
-                        singleLine = true
+                        value = renameEntryInput,
+                        onValueChange = { renameEntryInput = it },
+                        label = { Text("New name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 },
                 confirmButton = {
                     Button(onClick = {
-                        scope.launch {
-                            try {
-                                withContext(Dispatchers.IO) { api.move(entry.path, moveDestPath) }
-                                moveEntry = null; reload(currentPath)
-                            } catch (e: Exception) { onNotify(e.message ?: "Move failed") }
+                        val clean = renameEntryInput.replace("/", "").replace("\\", "").trim()
+                        if (clean.isNotBlank() && clean != entry.name) {
+                            val parent = entry.path.substringBeforeLast('/').ifBlank { "/" }
+                            val dest = if (parent == "/") "/$clean" else "$parent/$clean"
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { api.move(entry.path, dest) }
+                                    renameTargetEntry = null
+                                    onNotify("Renamed to $clean")
+                                    reload(currentPath)
+                                } catch (e: Exception) { onNotify(e.message ?: "Rename failed") }
+                            }
+                        } else {
+                            renameTargetEntry = null
                         }
-                    }) { Text("Apply") }
+                    }) { Text("Rename") }
                 },
-                dismissButton = { TextButton(onClick = { moveEntry = null }) { Text("Cancel") } }
+                dismissButton = { TextButton(onClick = { renameTargetEntry = null }) { Text("Cancel") } }
+            )
+        }
+
+        if (moveTargets.isNotEmpty()) {
+            var foldersList by remember(moveTargets) { mutableStateOf(listOf("/")) }
+            var selectedDestFolder by remember(moveTargets) { mutableStateOf(currentPath) }
+            var inlineNewFolder by remember(moveTargets) { mutableStateOf("") }
+            var moveBusy by remember(moveTargets) { mutableStateOf(false) }
+
+            LaunchedEffect(moveTargets) {
+                try {
+                    val loaded = withContext(Dispatchers.IO) { api.listFolders() }
+                    foldersList = loaded
+                    if (selectedDestFolder !in loaded) selectedDestFolder = "/"
+                } catch (_: Exception) {}
+            }
+
+            AlertDialog(
+                onDismissRequest = { if (!moveBusy) moveTargets = emptyList() },
+                title = {
+                    Text(
+                        if (moveTargets.size == 1) "Move \"${moveTargets.first().name}\""
+                        else "Move ${moveTargets.size} Selected Items"
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().height(340.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Pick destination folder:", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items(foldersList) { folderPath ->
+                                val isSel = folderPath == selectedDestFolder
+                                val selfMoveBlocked = moveTargets.any { it.isDir && (folderPath == it.path || folderPath.startsWith(it.path + "/")) }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isSel) Color(0xFF1E3A5F) else Color(0xFF1E293B))
+                                        .clickable(enabled = !moveBusy && !selfMoveBlocked) { selectedDestFolder = folderPath }
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        if (folderPath == "/Encrypted") Icons.Default.Lock else Icons.Default.Folder,
+                                        contentDescription = null,
+                                        tint = if (isSel) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = if (folderPath == "/") "Root (/)" else folderPath,
+                                        color = if (selfMoveBlocked) Color(0xFF64748B) else Color.White,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedTextField(
+                                value = inlineNewFolder,
+                                onValueChange = { inlineNewFolder = it },
+                                label = { Text("New folder in ${if (selectedDestFolder == "/") "Root" else selectedDestFolder.substringAfterLast('/')}") },
+                                singleLine = true,
+                                enabled = !moveBusy,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                enabled = !moveBusy && inlineNewFolder.isNotBlank(),
+                                onClick = {
+                                    val clean = inlineNewFolder.replace("/", "").replace("\\", "").trim()
+                                    if (clean.isBlank()) return@OutlinedButton
+                                    val newPath = if (selectedDestFolder == "/") "/$clean" else "$selectedDestFolder/$clean"
+                                    moveBusy = true
+                                    scope.launch {
+                                        try {
+                                            val updatedFolders = withContext(Dispatchers.IO) {
+                                                api.mkdir(newPath)
+                                                api.listFolders()
+                                            }
+                                            foldersList = updatedFolders
+                                            selectedDestFolder = newPath
+                                            inlineNewFolder = ""
+                                            onNotify("Created $newPath")
+                                        } catch (e: Exception) {
+                                            onNotify(e.message ?: "Could not create folder")
+                                        } finally {
+                                            moveBusy = false
+                                        }
+                                    }
+                                }
+                            ) { Text("+ Add") }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !moveBusy,
+                        onClick = {
+                            moveBusy = true
+                            val itemsToMove = moveTargets
+                            val destFolder = selectedDestFolder
+                            scope.launch {
+                                try {
+                                    var moved = 0
+                                    withContext(Dispatchers.IO) {
+                                        for (item in itemsToMove) {
+                                            val dest = if (destFolder == "/") "/${item.name}" else "$destFolder/${item.name}"
+                                            if (dest != item.path) {
+                                                api.move(item.path, dest)
+                                                moved++
+                                            }
+                                        }
+                                    }
+                                    moveTargets = emptyList()
+                                    selectMode = false
+                                    selectedPaths = emptySet()
+                                    onNotify(if (moved > 0) "Moved $moved item(s) to $destFolder" else "Already in $destFolder")
+                                    reload(currentPath)
+                                } catch (e: Exception) {
+                                    onNotify(e.message ?: "Move failed")
+                                } finally {
+                                    moveBusy = false
+                                }
+                            }
+                        }
+                    ) { Text(if (moveBusy) "Moving..." else "Move Here") }
+                },
+                dismissButton = {
+                    TextButton(enabled = !moveBusy, onClick = { moveTargets = emptyList() }) { Text("Cancel") }
+                }
             )
         }
 
@@ -1818,6 +1994,10 @@ fun DriveExplorerTab(
                 entry = entry,
                 signed = signed,
                 onSaveToDevice = { triggerSave(entry) },
+                onShareFile = {
+                    viewerData = null
+                    shareEntry = entry
+                },
                 onDeleteFile = if (entry.path != "/Encrypted") {
                     {
                         viewerData = null

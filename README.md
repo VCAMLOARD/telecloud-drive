@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.2)
+# TeleCloud Drive (v1.5.3)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,15 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.2
+## What's New in v1.5.3
+- **Deeper Full-Play Buffering (`16 MB` Look-Ahead / `8` HTTP/1.1 Lanes)**: Expands `ParallelBlockPool` to `8` concurrent `HTTP/1.1` connections, `16 MB` look-ahead prefetch (`28 MB` pool), and `30s–120s` `DefaultLoadControl` (`4.5s` initial pre-buffer) so HD videos play smoothly to the end with zero mid-video stalls.
+- **Full-Screen Distraction-Free Player with `⋮` Three-Dots Menu**: Replaces the bulky top action ribbon inside the video/image viewer with a sleek floating top bar (`←` back + **`⋮`** menu containing **Save to Device**, **Share Public Link**, **Delete Permanently** with confirmation, and **Close**) — giving full-screen viewing with zero accidental Delete taps.
+- **Real File-Manager Folder Organization (Separate `Move` & `Rename` + Drag-and-Drop)**:
+  - **`Move to Folder`** (`GET /api/fs/folders`): Visual destination folder picker (works for both single items and multi-select bulk moves) with inline **`+ New Folder`** creation inside any destination folder — no manual path typing needed.
+  - **`Rename`**: Simple name-only edit keeping the current folder unchanged.
+  - **Web Drag-and-Drop**: Drag single or selected files directly onto any folder row, grid tile, or breadcrumb to move them instantly.
+
+## Highlights from v1.5.2
 - **True HTTP/1.1 Multi-Socket Streaming & Uploads (`OkHttp` Fix)**: Forces separate `HTTP/1.1` TCP connections on `ParallelBlockPool` and chunk uploaders so Tailscale Funnel never coalesces 6 parallel streams onto a single throttled HTTP/2 socket (`~4.8x` faster than HTTP/2 multiplexing), plus `8`-block prefetch (`18 MB` pool) and `20s–90s` `DefaultLoadControl`.
 - **Optional Direct HTTPS (`DIRECT_HTTPS_DOMAIN`, Built-In Let's Encrypt `tls-alpn-01`)**: Self-hosted Ubuntu/Linux servers with port `443` open can serve trusted HTTPS directly with zero relay bottleneck (`~25 MB/s` VM → Telegram), alongside an in-app **Server URL** switcher in Android Settings.
 - **Automatic Missing Thumbnails & Video Extraction Fallback**: Android `generateLocalThumbJpeg` adds `ParcelFileDescriptor` + `getScaledFrameAtTime` fallbacks, Web `makeThumbFromUrl` switches to `preload='auto'`, and Drive folders automatically fill missing photo/video thumbnails quietly on load.

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TeleCloud Drive v1.5.2</title>
+  <title>TeleCloud Drive v1.5.3</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -70,6 +70,7 @@
             <button id="genThumbsBtn" title="Generate cached thumbnails for photos & videos in this folder">🖼️ Thumbnails</button>
             <button id="selectAllBtn" title="Select / Clear All">☑ Select All</button>
             <button id="webClipBtn" title="Create highlight clip on Laptop or Colab/Kaggle GPU with Music & Lyrics">🎬 Create Clip</button>
+            <button id="bulkMoveBtn" class="hidden">📁 Move Selected</button>
             <button id="bulkDeleteBtn" class="danger hidden">🗑️ Delete Selected</button>
             <button id="newFolderBtn">+ New Folder</button>
             <label class="check-item pill" style="cursor:pointer" title="Encrypt files with AES-256-CTR before upload">
@@ -422,7 +423,7 @@
             </div>
           </div>
           <div class="panel-card">
-            <h2>Download &amp; Share Native Apps (v1.5.2)</h2>
+            <h2>Download &amp; Share Native Apps (v1.5.3)</h2>
             <p>Install on Android Phone, Smart Android TV (Mi Box), or Windows 11 Laptop (Icedrive-style T:\ Virtual Drive). Copy the links below to share with family or transfer to your PC.</p>
             <div style="display:flex;flex-direction:column;gap:10px">
               <div style="display:flex;gap:8px">
@@ -472,14 +473,20 @@
   <!-- PREVIEW MODAL -->
   <div id="previewModal" class="modal-backdrop hidden">
     <div class="modal-card">
-      <div class="modal-head">
-        <strong id="previewTitle">Preview</strong>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button id="previewAskAiBtn">✨ Ask Gemini</button>
-          <button id="previewPeopleBtn">👤 Tag People</button>
-          <button id="previewSaveBtn">⬇️ Save to Device</button>
-          <button id="previewDelBtn" class="danger">🗑️ Delete</button>
-          <button id="previewCloseBtn">✕ Close</button>
+      <div class="modal-head" style="padding:8px 12px">
+        <strong id="previewTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Preview</strong>
+        <div style="display:flex;gap:8px;align-items:center">
+          <div class="preview-menu-wrap">
+            <button id="previewMenuBtn" title="Options">⋮</button>
+            <div id="previewMenuPop" class="preview-menu-pop hidden">
+              <button id="previewSaveBtn">⬇️ Save to Device</button>
+              <button id="previewShareBtn">🔗 Share Public Link</button>
+              <button id="previewAskAiBtn">✨ Ask Gemini</button>
+              <button id="previewPeopleBtn">👤 Tag People</button>
+              <button id="previewDelBtn" class="danger">🗑️ Delete Permanently</button>
+            </div>
+          </div>
+          <button id="previewCloseBtn" title="Close">✕</button>
         </div>
       </div>
       <div id="previewAiBox" class="hidden" style="padding:10px 14px;background:rgba(56,189,248,.12);border-bottom:1px solid var(--border);font-size:13px;white-space:pre-wrap"></div>
@@ -625,6 +632,30 @@
           <button id="refreshRenderJobsBtn" type="button" style="padding:4px 10px;font-size:12px">↻ Refresh Queue</button>
         </div>
         <div id="renderJobsList" style="margin-top:8px"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VISUAL MOVE TO FOLDER MODAL -->
+  <div id="moveModal" class="modal-backdrop hidden">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <strong id="moveModalTitle">Move to Folder</strong>
+        <button id="moveCloseBtn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label>Select Destination Folder</label>
+          <select id="moveFolderSelect"></select>
+        </div>
+        <div class="field">
+          <label>Or Create New Subfolder Here</label>
+          <div style="display:flex;gap:8px">
+            <input id="moveNewFolderInput" placeholder="New folder name">
+            <button id="moveCreateFolderBtn" type="button">+ Create</button>
+          </div>
+        </div>
+        <button id="confirmMoveBtn" class="primary" style="width:100%">📁 Move Here</button>
       </div>
     </div>
   </div>

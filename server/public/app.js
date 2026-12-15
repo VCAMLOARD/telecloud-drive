@@ -209,6 +209,26 @@ async function refreshStatus() {
   if (st.ai) renderAiStatus(st.ai);
 }
 
+function attachDropTarget(el, destFolder) {
+  el.ondragover = (ev) => {
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'move';
+    el.classList.add('drop-target-hover');
+  };
+  el.ondragleave = () => el.classList.remove('drop-target-hover');
+  el.ondrop = async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    el.classList.remove('drop-target-hover');
+    const raw = ev.dataTransfer.getData('application/x-telecloud-paths');
+    if (!raw) return;
+    let paths = [];
+    try { paths = JSON.parse(raw); } catch {}
+    if (!paths.length) return;
+    await movePathsToFolder(paths, destFolder);
+  };
+}
+
 function renderBreadcrumbs() {
   const el = $('breadcrumbs');
   el.innerHTML = '';
@@ -218,6 +238,7 @@ function renderBreadcrumbs() {
     s.className = 'crumb';
     s.textContent = label;
     s.onclick = () => loadDir(target);
+    attachDropTarget(s, target);
     el.appendChild(s);
   };
   addCrumb('🏠 Root', '/');
@@ -233,9 +254,12 @@ function renderBreadcrumbs() {
 }
 
 function updateBulkBtn() {
-  const b = $('bulkDeleteBtn');
-  b.classList.toggle('hidden', selectedPaths.size === 0);
-  b.textContent = `🗑️ Delete Selected (${selectedPaths.size})`;
+  const delBtn = $('bulkDeleteBtn');
+  const mvBtn = $('bulkMoveBtn');
+  delBtn.classList.toggle('hidden', selectedPaths.size === 0);
+  mvBtn.classList.toggle('hidden', selectedPaths.size === 0);
+  delBtn.textContent = `🗑️ Delete Selected (${selectedPaths.size})`;
+  mvBtn.textContent = `📁 Move Selected (${selectedPaths.size})`;
 }
 
 async function toggleEncryptEntry(entry) {
@@ -353,9 +377,21 @@ function renderEntries(entries) {
   for (const e of sorted) {
     const canDel = e.path !== '/Encrypted';
     const peopleHint = e.people?.length ? ` • 👤 ${e.people.map((p) => p.name).join(', ')}` : '';
+    const attachItemDrag = (el) => {
+      if (!canDel) return;
+      el.draggable = true;
+      el.ondragstart = (ev) => {
+        const dragList = selectedPaths.has(e.path) ? [...selectedPaths] : [e.path];
+        ev.dataTransfer.setData('application/x-telecloud-paths', JSON.stringify(dragList));
+        ev.dataTransfer.effectAllowed = 'move';
+      };
+    };
+
     if (viewMode === 'grid') {
       const tile = document.createElement('div');
       tile.className = 'file-tile';
+      attachItemDrag(tile);
+      if (e.type === 'dir') attachDropTarget(tile, e.path);
 
       if (canDel) {
         const cbRow = document.createElement('div');
@@ -426,12 +462,19 @@ function renderEntries(entries) {
       bShare.onclick = () => openShareModal(e.path);
       btns.appendChild(bShare);
 
-      const bMove = document.createElement('button');
-      bMove.textContent = 'Move';
-      bMove.onclick = () => movePrompt(e);
-      btns.appendChild(bMove);
-
       if (canDel) {
+        const bRen = document.createElement('button');
+        bRen.textContent = '✏️';
+        bRen.title = 'Rename';
+        bRen.onclick = () => renamePrompt(e);
+        btns.appendChild(bRen);
+
+        const bMove = document.createElement('button');
+        bMove.textContent = '📁';
+        bMove.title = 'Move to Folder';
+        bMove.onclick = () => openMoveModal([e.path]);
+        btns.appendChild(bMove);
+
         const bDel = document.createElement('button');
         bDel.className = 'danger';
         bDel.textContent = '🗑️';
@@ -446,6 +489,8 @@ function renderEntries(entries) {
 
     const row = document.createElement('div');
     row.className = 'file-row';
+    attachItemDrag(row);
+    if (e.type === 'dir') attachDropTarget(row, e.path);
 
     const main = document.createElement('div');
     main.className = 'file-main';
@@ -516,12 +561,17 @@ function renderEntries(entries) {
       btns.appendChild(bAsk);
     }
 
-    const bMove = document.createElement('button');
-    bMove.textContent = 'Move / Rename';
-    bMove.onclick = () => movePrompt(e);
-    btns.appendChild(bMove);
-
     if (canDel) {
+      const bRen = document.createElement('button');
+      bRen.textContent = '✏️ Rename';
+      bRen.onclick = () => renamePrompt(e);
+      btns.appendChild(bRen);
+
+      const bMove = document.createElement('button');
+      bMove.textContent = '📁 Move';
+      bMove.onclick = () => openMoveModal([e.path]);
+      btns.appendChild(bMove);
+
       const bDel = document.createElement('button');
       bDel.className = 'danger';
       bDel.textContent = '🗑️ Delete';
@@ -612,13 +662,67 @@ async function saveFile(filePath) {
   }
 }
 
-async function movePrompt(entry) {
-  const dest = prompt(`Move or rename "${entry.path}" to path:`, entry.path);
-  if (!dest || dest === entry.path) return;
+async function renamePrompt(entry) {
+  const nextName = prompt(`Rename "${entry.name}" to:`, entry.name);
+  if (!nextName) return;
+  const clean = nextName.replace(/[\\/]/g, '').trim();
+  if (!clean || clean === entry.name) return;
+  const parent = entry.path.lastIndexOf('/') <= 0 ? '/' : entry.path.slice(0, entry.path.lastIndexOf('/'));
+  const dest = parent === '/' ? `/${clean}` : `${parent}/${clean}`;
   try {
     await api('/api/fs/move', { method: 'POST', json: { from: entry.path, to: dest } });
-    toast('Moved successfully');
+    toast(`Renamed to ${clean}`);
     await loadDir(currentPath);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function movePathsToFolder(paths, destFolder) {
+  const folder = destFolder || '/';
+  let moved = 0;
+  try {
+    for (const src of paths) {
+      if (src === '/Encrypted' || src === folder || folder.startsWith(`${src}/`)) continue;
+      const name = src.split('/').pop();
+      const dest = folder === '/' ? `/${name}` : `${folder}/${name}`;
+      if (dest !== src) {
+        await api('/api/fs/move', { method: 'POST', json: { from: src, to: dest } });
+        moved++;
+      }
+    }
+    toast(moved ? `Moved ${moved} item(s) to ${folder}` : 'Already in destination folder');
+    await loadDir(currentPath);
+  } catch (err) {
+    toast(err.message, 4500);
+  }
+}
+
+let pendingMovePaths = [];
+async function refreshMoveFolderSelect(preferred) {
+  const { folders } = await api('/api/fs/folders');
+  const sel = $('moveFolderSelect');
+  sel.innerHTML = '';
+  for (const f of folders) {
+    const opt = document.createElement('option');
+    opt.value = f;
+    opt.textContent = f === '/' ? '🏠 Root (/)' : `📁 ${f}`;
+    sel.appendChild(opt);
+  }
+  if (preferred && folders.includes(preferred)) sel.value = preferred;
+  else if (folders.includes(currentPath)) sel.value = currentPath;
+}
+
+async function openMoveModal(paths) {
+  pendingMovePaths = paths.filter((p) => p !== '/Encrypted');
+  if (!pendingMovePaths.length) return toast('No movable items selected');
+  $('moveModalTitle').textContent = pendingMovePaths.length === 1
+    ? `Move "${pendingMovePaths[0].split('/').pop()}"`
+    : `Move ${pendingMovePaths.length} Selected Items`;
+  $('moveNewFolderInput').value = '';
+  try {
+    await refreshMoveFolderSelect(currentPath);
+    $('moveModal').classList.remove('hidden');
   } catch (err) {
     toast(err.message);
   }
@@ -1066,12 +1170,23 @@ $('searchInput').oninput = () => {
 $('aiSearchChk').onchange = () => { if ($('searchInput').value.trim()) runDriveSearch().catch((e) => toast(e.message)); };
 
 $('previewCloseBtn').onclick = () => {
+  $('previewMenuPop').classList.add('hidden');
   $('previewModal').classList.add('hidden');
   $('previewBody').innerHTML = '';
 };
-$('previewAskAiBtn').onclick = () => { if (activePreviewPath) askGeminiAboutFile(activePreviewPath, false); };
-$('previewSaveBtn').onclick = () => { if (activePreviewPath) saveFile(activePreviewPath); };
+$('previewMenuBtn').onclick = (ev) => {
+  ev.stopPropagation();
+  $('previewMenuPop').classList.toggle('hidden');
+};
+document.addEventListener('click', () => {
+  const pop = $('previewMenuPop');
+  if (pop && !pop.classList.contains('hidden')) pop.classList.add('hidden');
+});
+$('previewAskAiBtn').onclick = () => { $('previewMenuPop').classList.add('hidden'); if (activePreviewPath) askGeminiAboutFile(activePreviewPath, false); };
+$('previewSaveBtn').onclick = () => { $('previewMenuPop').classList.add('hidden'); if (activePreviewPath) saveFile(activePreviewPath); };
+$('previewShareBtn').onclick = () => { $('previewMenuPop').classList.add('hidden'); if (activePreviewPath) openShareModal(activePreviewPath); };
 $('previewDelBtn').onclick = async () => {
+  $('previewMenuPop').classList.add('hidden');
   if (!activePreviewPath) return;
   if (!confirm(`Delete "${activePreviewPath}" permanently?`)) return;
   try {
@@ -1082,6 +1197,26 @@ $('previewDelBtn').onclick = async () => {
     await Promise.all([loadDir(currentPath), refreshStatus()]);
   } catch (err) { toast(err.message); }
 };
+
+$('moveCloseBtn').onclick = () => $('moveModal').classList.add('hidden');
+$('moveCreateFolderBtn').onclick = async () => {
+  const clean = $('moveNewFolderInput').value.replace(/[\\/]/g, '').trim();
+  if (!clean) return;
+  const base = $('moveFolderSelect').value || '/';
+  const next = base === '/' ? `/${clean}` : `${base}/${clean}`;
+  try {
+    await api('/api/fs/mkdir', { method: 'POST', json: { path: next } });
+    $('moveNewFolderInput').value = '';
+    await refreshMoveFolderSelect(next);
+    toast(`Created ${next}`);
+  } catch (err) { toast(err.message); }
+};
+$('confirmMoveBtn').onclick = async () => {
+  const dest = $('moveFolderSelect').value || '/';
+  $('moveModal').classList.add('hidden');
+  await movePathsToFolder(pendingMovePaths, dest);
+};
+$('bulkMoveBtn').onclick = () => openMoveModal([...selectedPaths]);
 
 $('selectAllBtn').onclick = () => {
   const cbs = [...document.querySelectorAll('#fileList input[type="checkbox"]')];

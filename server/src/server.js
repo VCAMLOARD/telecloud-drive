@@ -153,7 +153,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.2',
+      version: '1.5.3',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -505,6 +505,15 @@ async function handleApi(req, res, u) {
   }
 
   // ---------- File & Folder Management ----------
+  if (req.method === 'GET' && pathname === '/api/fs/folders') {
+    const folders = [];
+    for (const n of index.nodes.values()) {
+      if (n.type === 'dir') folders.push(n.path);
+    }
+    folders.sort((a, b) => (a === '/' ? -1 : b === '/' ? 1 : a.localeCompare(b)));
+    return sendJson(res, 200, { folders });
+  }
+
   if (req.method === 'GET' && pathname === '/api/fs/list') {
     const dirPath = norm(u.searchParams.get('path') || '/');
     const node = index.get(dirPath);
@@ -1172,7 +1181,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.2 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.3 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 
   if (DIRECT_HTTPS_DOMAIN) {

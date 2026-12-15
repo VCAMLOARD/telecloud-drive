@@ -187,6 +187,14 @@ class ApiClient(private val prefs: AppPrefs) {
         return parseEntries(res.getJSONArray("entries"))
     }
 
+    fun listFolders(): List<String> {
+        val o = authGet("/api/fs/folders")
+        val arr = o.optJSONArray("folders") ?: return listOf("/")
+        return buildList {
+            for (i in 0 until arr.length()) add(arr.getString(i))
+        }.ifEmpty { listOf("/") }
+    }
+
     fun mkdir(dirPath: String) {
         authPost("/api/fs/mkdir", JSONObject().put("path", dirPath))
     }

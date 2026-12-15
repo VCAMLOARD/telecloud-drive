@@ -10,9 +10,24 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -107,57 +122,112 @@ fun ZeroDownloadViewerDialog(
     entry: DriveEntry,
     signed: SignedUrls,
     onSaveToDevice: () -> Unit,
+    onShareFile: (() -> Unit)? = null,
     onDeleteFile: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val ext = entry.ext
     var showConfirmDelete by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = Color(0xFF0B1120)
+            color = Color.Black
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                when {
+                    ext in SyncRule.VIDEO_EXTS || ext in SyncRule.AUDIO_EXTS ->
+                        ExoStreamPlayer(signed.streamUrl)
+                    ext in SyncRule.IMAGE_EXTS ->
+                        StreamingImageView(signed.streamUrl)
+                    ext == "pdf" ->
+                        TempPdfViewer(signed.streamUrl)
+                    else ->
+                        DocumentWebPreview(signed.previewUrl)
+                }
+
+                // Minimal floating top bar so nearly 100% of screen is usable while watching
                 Row(
                     modifier = Modifier
+                        .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .background(Color(0xFF111827))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = entry.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                        maxLines = 1,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = onSaveToDevice) { Text("Save") }
-                        if (onDeleteFile != null) {
-                            OutlinedButton(
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
-                                onClick = { showConfirmDelete = true }
-                            ) { Text("Delete") }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(end = 8.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color(0x990B1120))
+                            .padding(end = 10.dp)
+                    ) {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.ArrowBack, contentDescription = "Close", tint = Color.White)
                         }
-                        Button(onClick = onDismiss) { Text("Close") }
+                        Text(
+                            text = entry.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                }
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    when {
-                        ext in SyncRule.VIDEO_EXTS || ext in SyncRule.AUDIO_EXTS ->
-                            ExoStreamPlayer(signed.streamUrl)
-                        ext in SyncRule.IMAGE_EXTS ->
-                            StreamingImageView(signed.streamUrl)
-                        ext == "pdf" ->
-                            TempPdfViewer(signed.streamUrl)
-                        else ->
-                            DocumentWebPreview(signed.previewUrl)
+                    Box {
+                        IconButton(
+                            onClick = { showMoreMenu = true },
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color(0x990B1120))
+                        ) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = Color.White)
+                        }
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                text = { Text("Save to Device") },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onSaveToDevice()
+                                }
+                            )
+                            if (onShareFile != null) {
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                                    text = { Text("Share Public Link") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        onShareFile()
+                                    }
+                                )
+                            }
+                            if (onDeleteFile != null) {
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFFFCA5A5)) },
+                                    text = { Text("Delete Permanently", color = Color(0xFFFCA5A5)) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showConfirmDelete = true
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
+                                text = { Text("Close Viewer") },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onDismiss()
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -187,8 +257,8 @@ fun ZeroDownloadViewerDialog(
 private class ParallelBlockPool(private val streamUrl: String) {
     companion object {
         const val BLOCK_SIZE = 1024L * 1024L // 1 MB per HTTP Range request
-        const val PREFETCH_BLOCKS = 8        // Fetch up to 8 blocks ahead across 6 independent HTTP/1.1 connections
-        const val MAX_CACHED_BLOCKS = 18     // Cap RAM at ~18 MB
+        const val PREFETCH_BLOCKS = 16       // Fetch up to 16 MB ahead across 8 independent HTTP/1.1 connections
+        const val MAX_CACHED_BLOCKS = 28     // Cap RAM at ~28 MB
     }
 
     private val client = OkHttpClient.Builder()
@@ -199,7 +269,7 @@ private class ParallelBlockPool(private val streamUrl: String) {
         .followRedirects(true)
         .build()
 
-    private val executor = Executors.newFixedThreadPool(6)
+    private val executor = Executors.newFixedThreadPool(8)
     private val cache = ConcurrentHashMap<Long, CompletableFuture<ByteArray>>()
     private val released = AtomicBoolean(false)
     @Volatile
@@ -391,7 +461,7 @@ private fun ExoStreamPlayer(streamUrl: String) {
     val blockPool = remember(streamUrl) { ParallelBlockPool(streamUrl) }
     val exoPlayer = remember(streamUrl) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20_000, 90_000, 3_000, 5_000)
+            .setBufferDurationsMs(30_000, 120_000, 4_500, 6_000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val parallelFactory = DataSource.Factory { ParallelRangeDataSource(blockPool) }
