@@ -2,6 +2,12 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Net.Http
 
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType](3072 -bor 12288)
+} catch {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+}
+
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $AppDir = Join-Path $env:LOCALAPPDATA "TeleCloudDrive"
@@ -9,11 +15,20 @@ $BinDir = Join-Path $AppDir "bin"
 $CacheDir = Join-Path $AppDir "cache"
 $RcloneExe = Join-Path $BinDir "rclone.exe"
 $RcloneConf = Join-Path $AppDir "rclone.conf"
+$RcloneLog = Join-Path $AppDir "rclone.log"
 $SettingsPath = Join-Path $AppDir "settings.json"
 $StartupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "TeleCloudDrive.lnk"
 $RcloneRcUrl = "http://127.0.0.1:5572"
 $SrcIco = Join-Path $PSScriptRoot "telecloud.ico"
 $AppIco = Join-Path $AppDir "telecloud.ico"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Normalize-ServerUrl([string]$raw) {
+    $u = [string]$raw
+    $u = $u.Trim().TrimEnd('/')
+    if ($u -match '/webdav$') { $u = $u -replace '/webdav$', '' }
+    return $u.TrimEnd('/')
+}
 
 New-Item -ItemType Directory -Force -Path $AppDir, $BinDir, $CacheDir | Out-Null
 if (Test-Path $SrcIco) {
@@ -104,14 +119,14 @@ function Load-Settings {
 
 function Save-Settings($url, $user, $pass, $drive, $cache, $autoMount) {
     $obj = [PSCustomObject]@{
-        serverUrl = $url.Trim().TrimEnd('/')
+        serverUrl = (Normalize-ServerUrl $url)
         username  = $user.Trim()
         passEnc   = (Protect-Secret $pass)
         drive     = $drive
         cacheSize = $cache
         autoMount = [bool]$autoMount
     }
-    $obj | ConvertTo-Json | Set-Content -Path $SettingsPath -Encoding UTF8
+    [System.IO.File]::WriteAllText($SettingsPath, ($obj | ConvertTo-Json), $Utf8NoBom)
 }
 
 function Test-WinFspInstalled {
@@ -172,21 +187,15 @@ function Install-Dependencies {
 }
 
 function Write-RcloneConfig([string]$url, [string]$user, [string]$pass) {
-    $cleanUrl = $url.Trim().TrimEnd('/') + "/webdav/"
+    $cleanUrl = (Normalize-ServerUrl $url) + "/webdav/"
     $obscured = & $RcloneExe obscure $pass
-    $conf = @"
-[telecloud]
-type = webdav
-url = $cleanUrl
-vendor = other
-user = $user
-pass = $obscured
-"@
-    Set-Content -Path $RcloneConf -Value $conf -Encoding UTF8
+    $conf = "[telecloud]`r`ntype = webdav`r`nurl = $cleanUrl`r`nvendor = other`r`nuser = $user`r`npass = $obscured`r`n"
+    [System.IO.File]::WriteAllText($RcloneConf, $conf, $Utf8NoBom)
 }
 
 function Mount-Drive {
-    $url = $txtUrl.Text.Trim().TrimEnd('/')
+    $url = Normalize-ServerUrl $txtUrl.Text
+    $txtUrl.Text = $url
     $user = $txtUser.Text.Trim()
     $pass = $txtPass.Text
     $drive = $cmbDrive.SelectedItem.ToString()
@@ -205,10 +214,18 @@ function Mount-Drive {
         return
     }
 
+    # Ensure no leftover rclone instance holds the drive letter or RC port
+    try { Invoke-RestMethod -Uri "$RcloneRcUrl/core/quit" -Method Post -TimeoutSec 2 | Out-Null; Start-Sleep -Milliseconds 600 } catch {}
+    Get-Process -Name "rclone" -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ($_.Path -and $_.Path -eq $RcloneExe) { $_.Kill(); $_.WaitForExit(1500) | Out-Null }
+        } catch {}
+    }
+
     try {
         $health = Invoke-RestMethod -Uri "$url/api/health" -Method Get -TimeoutSec 8
         if ($url -match '\.ts\.net$' -and $health.directHttps -and $health.directHttps.trusted -and $health.directHttps.url) {
-            $dhUrl = $health.directHttps.url.TrimEnd('/')
+            $dhUrl = Normalize-ServerUrl $health.directHttps.url
             $ans = [System.Windows.Forms.MessageBox]::Show(
                 "A much faster Direct HTTPS address is active on your server:`r`n$dhUrl`r`n`r`nSwitch from slow .ts.net to Direct HTTPS automatically?",
                 "TeleCloud Drive", "YesNo", "Question"
@@ -219,7 +236,9 @@ function Mount-Drive {
                 Update-Log "Switched Server URL to fast Direct HTTPS: $url"
             }
         }
-    } catch {}
+    } catch {
+        Update-Log "Health check note ($url): $($_.Exception.Message)"
+    }
 
     Save-Settings $url $user $pass $drive $cache $chkAuto.Checked
     Write-RcloneConfig $url $user $pass
@@ -247,6 +266,7 @@ function Mount-Drive {
     # Clean any stale mapped drive from older versions so drive mounts cleanly as a fixed volume
     try { cmd /c "net use $drive /delete /y >nul 2>&1" } catch {}
 
+    if (Test-Path $RcloneLog) { Remove-Item $RcloneLog -Force -ErrorAction SilentlyContinue }
     $args = @(
         "mount", "telecloud:", $drive,
         "--config", "`"$RcloneConf`"",
@@ -264,7 +284,9 @@ function Mount-Drive {
         "--timeout", "60s",
         "--low-level-retries", "3",
         "--dir-cache-time", "15s",
-        "--cache-dir", "`"$CacheDir`""
+        "--cache-dir", "`"$CacheDir`"",
+        "--log-file", "`"$RcloneLog`"",
+        "--log-level", "ERROR"
     )
     Update-Log "Mounting TeleCloud Drive on $drive (Local Drive Mode, Cache $cache)..."
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -276,9 +298,16 @@ function Mount-Drive {
 
     Start-Sleep -Milliseconds 1800
     if ($script:MountProc.HasExited) {
-        Update-Log "Mount exited unexpectedly (code $($script:MountProc.ExitCode)). Check URL/credentials."
+        $errTail = ""
+        if (Test-Path $RcloneLog) {
+            $errTail = (Get-Content $RcloneLog -Tail 4 -ErrorAction SilentlyContinue) -join " | "
+        }
+        Update-Log "Mount exited (code $($script:MountProc.ExitCode)): $errTail"
         $lblStatus.Text = "Status: Mount failed"
         $lblStatus.ForeColor = [System.Drawing.Color]::Salmon
+        if ($errTail) {
+            [System.Windows.Forms.MessageBox]::Show("Mount failed:`r`n$errTail", "TeleCloud Drive", "OK", "Error") | Out-Null
+        }
     } else {
         $script:MountedDrive = $drive
         Set-DriveIcon $drive "TeleCloud Drive"
@@ -314,7 +343,8 @@ function Unmount-Drive {
 }
 
 function Upload-LargeFiles {
-    $url = $txtUrl.Text.Trim().TrimEnd('/')
+    $url = Normalize-ServerUrl $txtUrl.Text
+    $txtUrl.Text = $url
     $user = $txtUser.Text.Trim()
     $pass = $txtPass.Text
     if ([string]::IsNullOrWhiteSpace($url) -or [string]::IsNullOrWhiteSpace($pass)) {
@@ -446,7 +476,8 @@ function Upload-LargeFiles {
 }
 
 function Unlock-ServerVault {
-    $url = $txtUrl.Text.Trim().TrimEnd('/')
+    $url = Normalize-ServerUrl $txtUrl.Text
+    $txtUrl.Text = $url
     $user = $txtUser.Text.Trim()
     $pass = $txtPass.Text
     if ([string]::IsNullOrWhiteSpace($url) -or [string]::IsNullOrWhiteSpace($pass)) {
