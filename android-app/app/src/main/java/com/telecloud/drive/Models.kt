@@ -20,6 +20,7 @@ data class PersonSummary(
 )
 
 data class AiStatus(
+    val enabled: Boolean = true,
     val hasKey: Boolean = false,
     val keyMasked: String = "",
     val model: String = "gemini-4-hydrogen",
@@ -30,6 +31,17 @@ data class AiStatus(
     val scanTotal: Int = 0,
     val scanCurrent: String = "",
     val scanLastError: String = ""
+)
+
+data class RenderJob(
+    val id: String,
+    val status: String,
+    val title: String,
+    val musicMode: String,
+    val targetWorker: String,
+    val progressNote: String,
+    val resultPath: String = "",
+    val error: String = ""
 )
 
 data class SearchIndexStatus(

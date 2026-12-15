@@ -168,8 +168,9 @@ class ApiClient(private val prefs: AppPrefs) {
         return parseEntries(res.getJSONArray("entries"))
     }
 
-    fun search(query: String, dirPath: String = "/"): List<DriveEntry> {
-        val res = authGet("/api/fs/search?q=${enc(query)}&path=${enc(dirPath)}")
+    fun search(query: String, dirPath: String = "/", aiSearch: Boolean = false): List<DriveEntry> {
+        val aiFlag = if (aiSearch) "1" else "0"
+        val res = authGet("/api/fs/search?q=${enc(query)}&path=${enc(dirPath)}&deep=1&ai=$aiFlag")
         return parseEntries(res.getJSONArray("entries"))
     }
 
@@ -628,9 +629,10 @@ class ApiClient(private val prefs: AppPrefs) {
 
     fun getAiStatus(): AiStatus = parseAiStatus(authGet("/api/ai/status"))
 
-    fun setAiConfig(apiKey: String?, model: String): AiStatus {
+    fun setAiConfig(apiKey: String?, model: String, enabled: Boolean? = null): AiStatus {
         val payload = JSONObject().put("model", model)
         if (!apiKey.isNullOrBlank()) payload.put("apiKey", apiKey.trim())
+        if (enabled != null) payload.put("enabled", enabled)
         return parseAiStatus(authPost("/api/ai/config", payload))
     }
 
@@ -640,6 +642,7 @@ class ApiClient(private val prefs: AppPrefs) {
     private fun parseAiStatus(o: JSONObject): AiStatus {
         val sp = o.optJSONObject("scanProgress")
         return AiStatus(
+            enabled = o.optBoolean("enabled", true),
             hasKey = o.optBoolean("hasKey", false),
             keyMasked = o.optString("keyMasked", ""),
             model = o.optString("model", "gemini-4-hydrogen"),
@@ -688,5 +691,102 @@ class ApiClient(private val prefs: AppPrefs) {
         if (!newName.isNullOrBlank()) payload.put("newName", newName.trim())
         if (!personId.isNullOrBlank()) payload.put("personId", personId)
         authPost("/api/ai/file/tag", payload)
+    }
+
+    fun askFileAi(path: String, question: String): String {
+        val res = authPost("/api/ai/file/ask", JSONObject().put("path", path).put("question", question))
+        return res.optString("answer", "")
+    }
+
+    fun generateLyrics(mood: String, randomMood: Boolean, title: String, theme: String, durationSec: Double): Pair<String, String> {
+        val res = authPost(
+            "/api/ai/lyrics",
+            JSONObject()
+                .put("mood", mood)
+                .put("randomMood", randomMood)
+                .put("title", title)
+                .put("theme", theme)
+                .put("durationSec", durationSec)
+        )
+        return res.optString("mood", mood) to res.optString("lyrics", "")
+    }
+
+    fun generateAiMusic(mood: String, randomMood: Boolean, lyrics: String, encrypt: Boolean = false): String {
+        val res = authPost(
+            "/api/ai/music",
+            JSONObject()
+                .put("mood", mood)
+                .put("randomMood", randomMood)
+                .put("lyrics", lyrics)
+                .put("encrypt", encrypt)
+        )
+        return res.getString("streamUrl")
+    }
+
+    fun listRenderJobs(): List<RenderJob> {
+        val arr = authGet("/api/render/jobs").optJSONArray("jobs") ?: JSONArray()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            RenderJob(
+                id = o.getString("id"),
+                status = o.optString("status", "queued"),
+                title = o.optString("title", "Highlight"),
+                musicMode = o.optString("musicMode", "none"),
+                targetWorker = o.optString("targetWorker", "colab"),
+                progressNote = o.optString("progressNote", ""),
+                resultPath = o.optString("resultPath", ""),
+                error = o.optString("error", "")
+            )
+        }
+    }
+
+    fun createRenderJob(
+        title: String,
+        items: List<String>,
+        photoSeconds: Float,
+        videoMaxSeconds: Float,
+        musicMode: String,
+        musicPath: String,
+        musicMood: String,
+        randomMood: Boolean,
+        lyricsMode: String,
+        lyricsText: String,
+        burnLyricsOverlay: Boolean,
+        outputFolder: String,
+        encrypt: Boolean,
+        targetWorker: String
+    ): RenderJob {
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        val payload = JSONObject()
+            .put("title", title)
+            .put("items", arr)
+            .put("photoSeconds", photoSeconds.toDouble())
+            .put("videoMaxSeconds", videoMaxSeconds.toDouble())
+            .put("musicMode", musicMode)
+            .put("musicPath", musicPath)
+            .put("musicMood", musicMood)
+            .put("randomMood", randomMood)
+            .put("lyricsMode", lyricsMode)
+            .put("lyricsText", lyricsText)
+            .put("burnLyricsOverlay", burnLyricsOverlay)
+            .put("outputFolder", outputFolder)
+            .put("encrypt", encrypt)
+            .put("targetWorker", targetWorker)
+        val o = authPost("/api/render/jobs", payload).getJSONObject("job")
+        return RenderJob(
+            id = o.getString("id"),
+            status = o.optString("status", "queued"),
+            title = o.optString("title", title),
+            musicMode = o.optString("musicMode", musicMode),
+            targetWorker = o.optString("targetWorker", targetWorker),
+            progressNote = o.optString("progressNote", ""),
+            resultPath = o.optString("resultPath", ""),
+            error = o.optString("error", "")
+        )
+    }
+
+    fun deleteRenderJob(id: String) {
+        authDelete("/api/render/jobs/${enc(id)}")
     }
 }

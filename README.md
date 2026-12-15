@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.4.0)
+# TeleCloud Drive (v1.5.0)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,15 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.4.0
+## What's New in v1.5.0
+- **Gemini AI Master On/Off Switch + Per-File "Ask Gemini" + Smart AI Search**: Toggle Gemini AI access ON or OFF anytime while keeping your saved API key. When ON, ask `gemini-4-hydrogen` about any specific document/image/media file (`POST /api/ai/file/ask`) or enable `✨ AI Search` (`?ai=1`).
+- **Laptop & Desktop Highlight Video Clip Creator (Web Console)**: Render `1280x720` highlight clips directly in your laptop's Chrome/Edge browser (`<canvas>` + `AudioContext` + `MediaRecorder`) with zero Oracle VM load, upload straight to TeleCloud, and optionally download locally.
+- **Music & Lyrics Studio for Highlight Clips (Phone, Laptop & Cloud GPU)**:
+  - **Custom Audio Track**: Upload music from Phone or Laptop or pick an audio file already stored on TeleCloud.
+  - **Gemini `lyria-3.5` AI Music + Aesthetic Moods**: Enter a style/feel prompt or click **🎲 Random Feel**, optionally write custom lyrics or generate aesthetic lyrics with Gemini (`POST /api/ai/lyrics`), and show timed lyric captions at the bottom of the clip.
+- **Free Google Colab / Kaggle Cloud GPU Render Queue (`TeleCloud_Cloud_GPU_Renderer.ipynb`)**: Send heavy HD render jobs (including **ACE-Step 1.5** sung vocal/instrumental songs & `h264_nvenc` rendering) from Android or Web to your Cloud GPU Queue and run our 1-click notebook on Colab free T4 / Kaggle GPU — saving the finished MP4 straight back into TeleCloud with zero VM RAM spike.
+
+## Highlights from v1.4.0
 - **Gemini 4 Hydrogen AI People, OCR & Search (`gemini-4-hydrogen`)**: Upgraded default AI Vision model to **`gemini-4-hydrogen`** (plus **`gemini-3.5-flash-lite`** and **`gemini-4-neon`** options) for face/person clustering, naming & filtering, plus extracting searchable OCR text & scene tags in the same pass.
 - **Deep Word Search Inside Files**: Search words and phrases inside **PDF**, **Word (`.docx`)**, **Excel (`.xlsx`/`.xls`/`.csv`)**, **Text/Code**, and **scanned image OCR** (encrypted Vault files stay AES-256-GCM sealed when locked), with inline context snippets in Drive search results.
 - **Live `%`, Elapsed Time & Approximate `ETA`**: Real-time transfer percentage, elapsed timer (`MM:SS`), and smoothed `ETA` on Android Live Transfer Banner + foreground notification, Web Console upload bar, and Windows 11 `T:\` uploader.

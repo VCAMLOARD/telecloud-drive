@@ -389,6 +389,9 @@ fun DriveExplorerTab(
     var generatingThumbs by remember { mutableStateOf(false) }
     var clipTargetEntries by remember { mutableStateOf<List<DriveEntry>>(emptyList()) }
     var indexingSearch by remember { mutableStateOf(false) }
+    var aiSearchEnabled by remember { mutableStateOf(false) }
+    var askAiEntry by remember { mutableStateOf<DriveEntry?>(null) }
+    var renderJobsList by remember { mutableStateOf<List<RenderJob>>(emptyList()) }
 
     fun reloadPeople() {
         scope.launch {
@@ -405,7 +408,7 @@ fun DriveExplorerTab(
             loading = true
             try {
                 val (res, st, ppl) = withContext(Dispatchers.IO) {
-                    val listRes = if (searchQuery.isNotBlank()) api.search(searchQuery, path) else api.list(path)
+                    val listRes = if (searchQuery.isNotBlank()) api.search(searchQuery, path, aiSearchEnabled) else api.list(path)
                     val stRes = try { api.getStatus() } catch (_: Exception) { null }
                     val pplRes = try { api.getPeople(null).first } catch (_: Exception) { emptyList() }
                     Triple(listRes, stRes, pplRes)
@@ -500,6 +503,11 @@ fun DriveExplorerTab(
                 placeholder = { Text("Search files, doc words, or people...") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
+            )
+            FilterChip(
+                selected = aiSearchEnabled,
+                onClick = { aiSearchEnabled = !aiSearchEnabled },
+                label = { Text("✨ AI") }
             )
             Button(onClick = { reload(currentPath) }) { Text("Go") }
             Box {
@@ -1080,6 +1088,10 @@ fun DriveExplorerTab(
                         }
                         OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
                             activeActionEntry = null
+                            askAiEntry = entry
+                        }) { Text("✨ Ask Gemini About This File") }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                            activeActionEntry = null
                             tagPersonEntry = entry
                         }) { Text("👤 Tag / Name Person") }
                         OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
@@ -1437,50 +1449,202 @@ fun DriveExplorerTab(
             )
         }
 
+        askAiEntry?.let { entry ->
+            var question by remember(entry.path) { mutableStateOf("") }
+            var answer by remember(entry.path) { mutableStateOf("") }
+            var askBusy by remember(entry.path) { mutableStateOf(false) }
+            AlertDialog(
+                onDismissRequest = { if (!askBusy) askAiEntry = null },
+                title = { Text("✨ Ask Gemini: ${entry.name}") },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = question,
+                            onValueChange = { question = it },
+                            label = { Text("Ask anything (blank = summarize & key details)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !askBusy
+                        )
+                        if (answer.isNotBlank()) {
+                            Text(answer, style = MaterialTheme.typography.bodySmall, color = Color(0xFFE2E8F0))
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(enabled = !askBusy, onClick = {
+                        askBusy = true
+                        answer = "Thinking with Gemini..."
+                        scope.launch {
+                            try {
+                                val res = withContext(Dispatchers.IO) { api.askFileAi(entry.path, question) }
+                                answer = res
+                            } catch (e: Exception) {
+                                answer = e.message ?: "Gemini request failed"
+                            } finally {
+                                askBusy = false
+                            }
+                        }
+                    }) { Text(if (askBusy) "Asking..." else "Ask Gemini") }
+                },
+                dismissButton = {
+                    TextButton(enabled = !askBusy, onClick = { askAiEntry = null }) { Text("Close") }
+                }
+            )
+        }
+
         if (clipTargetEntries.isNotEmpty()) {
             val defaultClipName = "Highlight_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())}"
             var clipTitle by remember(clipTargetEntries) { mutableStateOf(defaultClipName) }
+            var renderTarget by remember { mutableStateOf("phone") } // phone, colab, kaggle
             var secPerPhoto by remember { mutableFloatStateOf(3f) }
             var secPerVideo by remember { mutableFloatStateOf(5f) }
+            var musicMode by remember { mutableStateOf("none") } // none, local_file, drive_file, gemini_lyria, colab_acestep
+            var pickedAudioUri by remember { mutableStateOf<Uri?>(null) }
+            var pickedAudioLabel by remember { mutableStateOf("") }
+            var driveAudioPath by remember { mutableStateOf("") }
+            var musicMood by remember { mutableStateOf("") }
+            var lyricsMode by remember { mutableStateOf("none") } // none, custom, gemini
+            var lyricsText by remember { mutableStateOf("") }
+            var burnLyrics by remember { mutableStateOf(true) }
             var uploadClipDrive by remember { mutableStateOf(true) }
             var encryptClip by remember { mutableStateOf(false) }
             var saveClipPhone by remember { mutableStateOf(true) }
             var clipBusy by remember { mutableStateOf(false) }
             var clipStatus by remember { mutableStateOf("") }
 
+            val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                if (uri != null) {
+                    pickedAudioUri = uri
+                    pickedAudioLabel = queryFileMeta(context, uri).first
+                }
+            }
+            val randomMoods = listOf(
+                "Warm golden-hour lo-fi acoustic chill beats with soft piano & vinyl glow",
+                "Dreamy sunlit indie folk guitar & nostalgic memories",
+                "Uplifting cinematic strings with warm analog synth breeze",
+                "Mellow Indian indie acoustic guitar & gentle bansuri lo-fi chill",
+                "Soft sunset synthwave roadtrip with gentle warm pads",
+                "Cozy rainy evening acoustic fingerstyle & warm chords"
+            )
+
+            LaunchedEffect(clipTargetEntries) {
+                try { renderJobsList = withContext(Dispatchers.IO) { api.listRenderJobs() } } catch (_: Exception) {}
+            }
+
             AlertDialog(
                 onDismissRequest = { if (!clipBusy) clipTargetEntries = emptyList() },
-                title = { Text("🎬 Create Highlight Video Clip") },
+                title = { Text("🎬 Highlight Video Clip & AI Music") },
                 text = {
                     Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Selected ${clipTargetEntries.size.coerceAtMost(16)} photo/video(s). Renders on your phone's GPU & clears temp work files immediately.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        Text("Selected ${clipTargetEntries.size.coerceAtMost(16)} photo/video(s).", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        Text("Where to Render:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("phone" to "📱 This Phone", "colab" to "☁️ Colab GPU", "kaggle" to "☁️ Kaggle GPU").forEach { (k, lbl) ->
+                                FilterChip(selected = renderTarget == k, onClick = { if (!clipBusy) renderTarget = k }, label = { Text(lbl) })
+                            }
+                        }
                         OutlinedTextField(value = clipTitle, onValueChange = { clipTitle = it }, label = { Text("Clip Title") }, singleLine = true, enabled = !clipBusy)
-                        Text("Seconds per photo: ${secPerPhoto.toInt()}s", style = MaterialTheme.typography.bodySmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Seconds per photo: ${secPerPhoto.toInt()}s • Max per video: ${secPerVideo.toInt()}s", style = MaterialTheme.typography.bodySmall)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(2f, 3f, 4f).forEach { s ->
-                                FilterChip(selected = secPerPhoto == s, onClick = { if (!clipBusy) secPerPhoto = s }, label = { Text("${s.toInt()}s") })
+                                FilterChip(selected = secPerPhoto == s, onClick = { if (!clipBusy) secPerPhoto = s }, label = { Text("Img ${s.toInt()}s") })
+                            }
+                            listOf(5f, 8f).forEach { s ->
+                                FilterChip(selected = secPerVideo == s, onClick = { if (!clipBusy) secPerVideo = s }, label = { Text("Vid ${s.toInt()}s") })
                             }
                         }
-                        Text("Max seconds per video: ${secPerVideo.toInt()}s", style = MaterialTheme.typography.bodySmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(4f, 5f, 8f).forEach { s ->
-                                FilterChip(selected = secPerVideo == s, onClick = { if (!clipBusy) secPerVideo = s }, label = { Text("${s.toInt()}s") })
+
+                        Text("Music / Soundtrack:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                "none" to "Silent",
+                                "local_file" to "🎵 Phone Audio",
+                                "drive_file" to "☁️ Drive Path",
+                                "gemini_lyria" to "✨ Gemini Music",
+                                "colab_acestep" to "🎸 Colab ACE-Step"
+                            ).forEach { (k, lbl) ->
+                                FilterChip(selected = musicMode == k, onClick = { if (!clipBusy) musicMode = k }, label = { Text(lbl) })
                             }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = uploadClipDrive, onCheckedChange = { if (!clipBusy) uploadClipDrive = it })
-                            Text("Upload MP4 to TeleCloud (${if (currentPath == "/") "/Highlights" else currentPath})")
+
+                        if (musicMode == "local_file") {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(enabled = !clipBusy, onClick = { audioPicker.launch("audio/*") }) {
+                                    Text(if (pickedAudioUri != null) "Change Audio" else "Pick MP3 / Audio File")
+                                }
+                                if (pickedAudioLabel.isNotBlank()) {
+                                    Text(pickedAudioLabel, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        } else if (musicMode == "drive_file") {
+                            OutlinedTextField(value = driveAudioPath, onValueChange = { driveAudioPath = it }, label = { Text("Audio file path on Drive (e.g. /Music/song.mp3)") }, singleLine = true, enabled = !clipBusy)
+                        } else if (musicMode == "gemini_lyria" || musicMode == "colab_acestep") {
+                            OutlinedTextField(value = musicMood, onValueChange = { musicMood = it }, label = { Text("Music Style / Aesthetic Feel") }, singleLine = false, enabled = !clipBusy)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(enabled = !clipBusy, onClick = { musicMood = randomMoods.random() }) { Text("🎲 Random Feel") }
+                            }
                         }
-                        if (uploadClipDrive) {
+
+                        if (musicMode != "none") {
+                            Text("Lyrics & Captions:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("none" to "No Lyrics", "custom" to "Custom Lyrics", "gemini" to "✨ Gemini Lyrics").forEach { (k, lbl) ->
+                                    FilterChip(selected = lyricsMode == k, onClick = { if (!clipBusy) lyricsMode = k }, label = { Text(lbl) })
+                                }
+                            }
+                            if (lyricsMode == "gemini") {
+                                OutlinedButton(enabled = !clipBusy, onClick = {
+                                    scope.launch {
+                                        try {
+                                            val dur = clipTargetEntries.size * 3.5
+                                            val (mOut, lOut) = withContext(Dispatchers.IO) {
+                                                api.generateLyrics(musicMood, musicMood.isBlank(), clipTitle, clipTargetEntries.joinToString { it.name }.take(120), dur)
+                                            }
+                                            if (musicMood.isBlank()) musicMood = mOut
+                                            lyricsText = lOut
+                                        } catch (e: Exception) { onNotify(e.message ?: "Lyrics generation failed") }
+                                    }
+                                }) { Text("✨ Generate Lyrics Preview") }
+                            }
+                            if (lyricsMode != "none") {
+                                OutlinedTextField(value = lyricsText, onValueChange = { lyricsText = it }, label = { Text("Lyrics / Captions") }, enabled = !clipBusy)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = burnLyrics, onCheckedChange = { if (!clipBusy) burnLyrics = it })
+                                    Text("Show lyrics captions on video", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+
+                        if (renderTarget == "phone") {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = uploadClipDrive, onCheckedChange = { if (!clipBusy) uploadClipDrive = it })
+                                Text("Upload MP4 to TeleCloud (${if (currentPath == "/") "/Highlights" else currentPath})")
+                            }
+                            if (uploadClipDrive) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = encryptClip, onCheckedChange = { if (!clipBusy) encryptClip = it })
+                                    Text("Encrypt with Vault 🔒")
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = saveClipPhone, onCheckedChange = { if (!clipBusy) saveClipPhone = it })
+                                Text("Save copy to Phone Movies/TeleCloud_Clips")
+                            }
+                        } else {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(checked = encryptClip, onCheckedChange = { if (!clipBusy) encryptClip = it })
-                                Text("Encrypt with Vault 🔒")
+                                Text("Encrypt final Cloud GPU clip 🔒")
+                            }
+                            Text("After queuing, open TeleCloud_Cloud_GPU_Renderer.ipynb in Colab/Kaggle and click Run All.", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                        }
+
+                        if (renderJobsList.isNotEmpty()) {
+                            Text("Recent Cloud GPU Queue:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                            renderJobsList.take(3).forEach { rj ->
+                                Text("• ${rj.title} [${rj.status}] — ${rj.progressNote}", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
                             }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = saveClipPhone, onCheckedChange = { if (!clipBusy) saveClipPhone = it })
-                            Text("Save copy to Phone Movies/TeleCloud_Clips")
-                        }
+
                         if (clipStatus.isNotBlank()) {
                             Text(clipStatus, color = Color(0xFF38BDF8), style = MaterialTheme.typography.bodySmall)
                         }
@@ -1488,9 +1652,9 @@ fun DriveExplorerTab(
                 },
                 confirmButton = {
                     Button(
-                        enabled = !clipBusy && (uploadClipDrive || saveClipPhone),
+                        enabled = !clipBusy && (renderTarget != "phone" || uploadClipDrive || saveClipPhone),
                         onClick = {
-                            if (uploadClipDrive && encryptClip && serverStatus?.vaultUnlocked != true) {
+                            if (encryptClip && serverStatus?.vaultUnlocked != true) {
                                 onNotify("Unlock Vault in Vault & 2FA tab first")
                                 return@Button
                             }
@@ -1499,10 +1663,80 @@ fun DriveExplorerTab(
                             clipStatus = "Starting..."
                             scope.launch {
                                 try {
+                                    if (renderTarget != "phone") {
+                                        var resolvedMusicMode = musicMode
+                                        var musicRemotePath = driveAudioPath
+                                        if (musicMode == "local_file") {
+                                            val uri = pickedAudioUri ?: throw IllegalStateException("Pick a music file on your phone first")
+                                            val (aName, aSize, aMime) = queryFileMeta(context, uri)
+                                            musicRemotePath = "/Highlights/BGM_${System.currentTimeMillis()}_${aName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+                                            clipStatus = "Uploading selected music $aName for Cloud GPU..."
+                                            withContext(Dispatchers.IO) {
+                                                context.contentResolver.openInputStream(uri)?.use { inp ->
+                                                    api.uploadChunked(musicRemotePath, aSize, System.currentTimeMillis(), aMime, inp, encrypt = encryptClip)
+                                                } ?: throw IllegalStateException("Cannot open audio file")
+                                            }
+                                            resolvedMusicMode = "drive_file"
+                                        }
+                                        clipStatus = "Sending job to Cloud GPU queue..."
+                                        val job = withContext(Dispatchers.IO) {
+                                            api.createRenderJob(
+                                                title = clipTitle,
+                                                items = items.map { it.path },
+                                                photoSeconds = secPerPhoto,
+                                                videoMaxSeconds = secPerVideo,
+                                                musicMode = resolvedMusicMode,
+                                                musicPath = musicRemotePath,
+                                                musicMood = musicMood,
+                                                randomMood = musicMood.isBlank(),
+                                                lyricsMode = lyricsMode,
+                                                lyricsText = lyricsText,
+                                                burnLyricsOverlay = burnLyrics,
+                                                outputFolder = if (currentPath == "/") "/Highlights" else currentPath,
+                                                encrypt = encryptClip,
+                                                targetWorker = renderTarget
+                                            )
+                                        }
+                                        clipBusy = false
+                                        clipTargetEntries = emptyList()
+                                        selectMode = false
+                                        selectedPaths = emptySet()
+                                        onNotify("Queued Cloud GPU job ${job.id}! Run Colab/Kaggle notebook to render.")
+                                        return@launch
+                                    }
+
+                                    if (musicMode == "colab_acestep") {
+                                        throw IllegalStateException("ACE-Step 1.5 requires Colab GPU or Kaggle GPU — select Colab/Kaggle above!")
+                                    }
+
+                                    var finalLyrics = lyricsText
+                                    if (lyricsMode == "gemini" && finalLyrics.isBlank()) {
+                                        clipStatus = "Asking Gemini for aesthetic lyrics..."
+                                        val dur = items.size * 3.5
+                                        val (mOut, lOut) = withContext(Dispatchers.IO) {
+                                            api.generateLyrics(musicMood, musicMood.isBlank(), clipTitle, items.joinToString { it.name }.take(120), dur)
+                                        }
+                                        if (musicMood.isBlank()) musicMood = mOut
+                                        finalLyrics = lOut
+                                    }
+
+                                    var remoteAudioStream: String? = null
+                                    if (musicMode == "drive_file") {
+                                        if (driveAudioPath.isBlank()) throw IllegalStateException("Enter Drive audio path first")
+                                        remoteAudioStream = withContext(Dispatchers.IO) { api.signUrls(driveAudioPath).streamUrl }
+                                    } else if (musicMode == "gemini_lyria") {
+                                        clipStatus = "Generating AI music with Gemini Lyria 3.5..."
+                                        remoteAudioStream = withContext(Dispatchers.IO) {
+                                            api.generateAiMusic(musicMood, musicMood.isBlank(), finalLyrics, false)
+                                        }
+                                    }
+
                                     val cleanName = clipTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "Highlight" } + ".mp4"
                                     val remoteDest = if (uploadClipDrive) {
                                         if (currentPath == "/") "/Highlights/$cleanName" else "$currentPath/$cleanName"
                                     } else null
+                                    val parsedLyrics = finalLyrics.lines().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("[") }
+
                                     val msg = withContext(Dispatchers.IO) {
                                         HighlightClipMaker.buildAndSaveHighlightClip(
                                             context = context,
@@ -1511,6 +1745,10 @@ fun DriveExplorerTab(
                                             clipTitle = clipTitle,
                                             photoSeconds = secPerPhoto,
                                             videoMaxSeconds = secPerVideo,
+                                            audioUri = if (musicMode == "local_file") pickedAudioUri else null,
+                                            audioStreamUrl = remoteAudioStream,
+                                            lyricLines = parsedLyrics,
+                                            burnLyricsOverlay = burnLyrics,
                                             uploadToDrivePath = remoteDest,
                                             encryptUpload = encryptClip,
                                             saveToPhoneMovies = saveClipPhone,
@@ -1530,7 +1768,7 @@ fun DriveExplorerTab(
                                 }
                             }
                         }
-                    ) { Text(if (clipBusy) "Rendering..." else "Create Clip") }
+                    ) { Text(if (clipBusy) "Working..." else if (renderTarget == "phone") "Create Clip" else "Queue Cloud GPU") }
                 },
                 dismissButton = {
                     TextButton(enabled = !clipBusy, onClick = { clipTargetEntries = emptyList() }) { Text("Cancel") }
@@ -1890,6 +2128,7 @@ fun BackupAndSettingsTab(
     var showTg2fa by remember { mutableStateOf(false) }
 
     var aiStatus by remember { mutableStateOf<AiStatus?>(null) }
+    var aiEnabledInput by remember { mutableStateOf(true) }
     var aiKeyInput by remember { mutableStateOf("") }
     var aiModelInput by remember { mutableStateOf("gemini-4-hydrogen") }
 
@@ -1901,6 +2140,7 @@ fun BackupAndSettingsTab(
                 val ai = withContext(Dispatchers.IO) { try { api.getAiStatus() } catch (_: Exception) { null } }
                 if (ai != null) {
                     aiStatus = ai
+                    aiEnabledInput = ai.enabled
                     aiModelInput = ai.model
                 }
                 if (st.role == "admin") {
@@ -1938,16 +2178,29 @@ fun BackupAndSettingsTab(
         // 1.5 Gemini AI People & Face Recognition Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFF38BDF8))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Gemini AI Face & People Tagging", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFF38BDF8))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Gemini AI Access & People", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                    Switch(checked = aiEnabledInput, onCheckedChange = { nextOn ->
+                        aiEnabledInput = nextOn
+                        scope.launch {
+                            try {
+                                val next = withContext(Dispatchers.IO) { api.setAiConfig(null, aiModelInput, nextOn) }
+                                aiStatus = next
+                                onNotify(if (nextOn) "Gemini AI enabled" else "Gemini AI turned OFF (key kept)")
+                            } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                        }
+                    })
                 }
                 Text(
-                    if (aiStatus?.hasKey == true) "Key saved (${aiStatus?.keyMasked}) • Model: ${aiStatus?.model} • ${aiStatus?.personCount} people"
-                    else "Paste your Gemini API key to recognize people in photos & videos and filter by person like Google Photos.",
+                    (if (aiEnabledInput) "🟢 ON" else "🔴 OFF") + " • " +
+                        (if (aiStatus?.hasKey == true) "Key saved (${aiStatus?.keyMasked}) • ${aiStatus?.model} • ${aiStatus?.personCount} people"
+                        else "Paste your Gemini API key for People grouping, Ask Gemini, AI Search, and AI Music/Lyrics."),
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (aiStatus?.hasKey == true) Color(0xFF4ADE80) else Color(0xFF94A3B8)
+                    color = if (aiEnabledInput && aiStatus?.hasKey == true) Color(0xFF4ADE80) else Color(0xFF94A3B8)
                 )
                 OutlinedTextField(
                     value = aiKeyInput,
@@ -1966,7 +2219,7 @@ fun BackupAndSettingsTab(
                     Button(onClick = {
                         scope.launch {
                             try {
-                                val next = withContext(Dispatchers.IO) { api.setAiConfig(aiKeyInput.ifBlank { null }, aiModelInput) }
+                                val next = withContext(Dispatchers.IO) { api.setAiConfig(aiKeyInput.ifBlank { null }, aiModelInput, aiEnabledInput) }
                                 aiStatus = next
                                 aiKeyInput = ""
                                 onNotify("Gemini AI config saved!")

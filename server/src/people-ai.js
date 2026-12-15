@@ -4,8 +4,17 @@ const path = require('path');
 const crypto = require('crypto');
 const { keyOf, norm } = require('./index-store');
 const { detectImageMime } = require('./thumbs');
+const { isSearchableDoc, extractTextFromBuffer } = require('./content-search');
 
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+const AESTHETIC_MOODS = [
+  'Warm golden-hour lo-fi acoustic chill beats with soft vinyl texture and nostalgic piano',
+  'Dreamy sunlit indie folk guitar & gentle glockenspiel for warm family memories',
+  'Uplifting cinematic ambient strings with soft synth warmth and hopeful crescendo',
+  'Mellow Indian indie acoustic melody with soft flute & relaxed lo-fi groove',
+  'Soft sunset synthwave with warm analog pads and clean chillwave rhythm',
+  'Gentle acoustic fingerstyle guitar & cozy rainy evening cafe ambiance',
+];
 const MEDIA_EXTS = new Set([
   '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic', '.avif',
   '.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.3gp',
@@ -33,6 +42,7 @@ class PeopleAiStore {
     this.onMediaAnalyzed = onMediaAnalyzed;
     this.log = log || (() => {});
     this.data = {
+      enabled: true,
       geminiApiKey: '',
       model: DEFAULT_GEMINI_MODEL,
       nextPersonNum: 1,
@@ -54,6 +64,7 @@ class PeopleAiStore {
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (raw && typeof raw === 'object') {
+        this.data.enabled = raw.enabled !== false;
         this.data.geminiApiKey = String(raw.geminiApiKey || '');
         let loadedModel = String(raw.model || DEFAULT_GEMINI_MODEL);
         if (loadedModel === 'gemini-3.8-flash' || loadedModel === 'gemini-3-flash-preview') {
@@ -76,6 +87,7 @@ class PeopleAiStore {
 
   getStatus() {
     return {
+      enabled: this.data.enabled !== false,
       hasKey: Boolean(this.data.geminiApiKey),
       keyMasked: maskKey(this.data.geminiApiKey),
       model: this.data.model || DEFAULT_GEMINI_MODEL,
@@ -86,7 +98,10 @@ class PeopleAiStore {
     };
   }
 
-  setConfig({ apiKey, model }) {
+  setConfig({ apiKey, model, enabled }) {
+    if (typeof enabled === 'boolean') {
+      this.data.enabled = enabled;
+    }
     if (typeof apiKey === 'string') {
       const clean = apiKey.trim();
       if (clean) this.data.geminiApiKey = clean;
@@ -97,6 +112,15 @@ class PeopleAiStore {
     }
     this._save();
     return this.getStatus();
+  }
+
+  _requireAiReady() {
+    if (this.data.enabled === false) {
+      throw Object.assign(new Error('Gemini AI access is turned OFF. Enable it in AI Settings to use this feature.'), { status: 403 });
+    }
+    if (!this.data.geminiApiKey) {
+      throw Object.assign(new Error('Set your Gemini API Key in Settings / People & AI first.'), { status: 400 });
+    }
   }
 
   listPeople({ origin = '', username = '', signToken = null } = {}) {
@@ -335,9 +359,7 @@ class PeopleAiStore {
   }
 
   async scanFile(filePath) {
-    if (!this.data.geminiApiKey) {
-      throw Object.assign(new Error('Set your Gemini API Key in Settings / AI People first.'), { status: 400 });
-    }
+    this._requireAiReady();
     const p = norm(filePath);
     const node = this.index.get(p);
     if (!node || node.type !== 'file') throw Object.assign(new Error('File not found'), { status: 404 });
@@ -461,9 +483,7 @@ class PeopleAiStore {
   }
 
   startBatchScan({ paths = null, force = false } = {}) {
-    if (!this.data.geminiApiKey) {
-      throw Object.assign(new Error('Set your Gemini API Key first.'), { status: 400 });
-    }
+    this._requireAiReady();
     if (this.scanState.running) {
       return this.getStatus();
     }
@@ -514,6 +534,199 @@ class PeopleAiStore {
     });
 
     return this.getStatus();
+  }
+
+  async askAboutFile(filePath, question, { contentSearch = null } = {}) {
+    this._requireAiReady();
+    const p = norm(filePath);
+    const node = this.index.get(p);
+    if (!node || node.type !== 'file') throw Object.assign(new Error('File not found'), { status: 404 });
+    const isEnc = Boolean(node.encrypted || (node.parts || []).some((pt) => pt.cx));
+    if (isEnc && !this.storage.masterKey) {
+      throw Object.assign(new Error('Unlock Encryption Vault to ask Gemini about this encrypted file'), { status: 403 });
+    }
+
+    const q = String(question || '').trim() || 'Summarize this file clearly and extract any key dates, names, amounts, or details.';
+    const parts = [];
+    const ppl = this.getFilePeople(p).map((x) => x.name);
+    let contextMeta = `File: ${p} (${node.size || 0} bytes)${ppl.length ? `\nTagged people: ${ppl.join(', ')}` : ''}`;
+
+    if (isSearchableDoc(p)) {
+      let text = '';
+      if (contentSearch) {
+        const rec = contentSearch.docs?.[keyOf(p)];
+        if (rec) {
+          text = rec.encrypted ? '' : (rec.text || '');
+        }
+        if (!text && node.size > 0 && node.size <= 12 * 1024 * 1024) {
+          const buf = await this.storage.readFileBuffer(node, 12 * 1024 * 1024);
+          text = await extractTextFromBuffer(p, buf);
+          contentSearch.setText(p, { text, source: 'doc', encrypted: isEnc, size: node.size, mtime: node.mtime });
+        }
+      }
+      if (!text) {
+        throw Object.assign(new Error('Could not extract readable text from this file (or file exceeds 12 MB).'), { status: 400 });
+      }
+      parts.push({ text: `${contextMeta}\n\nDocument content:\n${text.slice(0, 24000)}\n\nUser Question: ${q}` });
+    } else if (isAiMediaFile(p)) {
+      const img = await this._getMediaImageForAi(p, node);
+      if (!img) {
+        throw Object.assign(new Error('Generate thumbnails first (or use an image <= 3 MB) so Gemini can inspect this media.'), { status: 400 });
+      }
+      parts.push({ text: `${contextMeta}\n\nUser Question: ${q}` });
+      parts.push({ inlineData: { mimeType: img.mime, data: img.buf.toString('base64') } });
+    } else {
+      throw Object.assign(new Error('Ask Gemini supports documents (PDF, Word, Excel, Text) and media thumbnails.'), { status: 400 });
+    }
+
+    const model = this.data.model || DEFAULT_GEMINI_MODEL;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: { temperature: 0.2 },
+      }),
+    });
+    const raw = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw Object.assign(new Error(raw?.error?.message || `Gemini API HTTP ${resp.status}`), { status: resp.status });
+    const answer = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('').trim() || 'No response returned.';
+    return { path: p, answer, model };
+  }
+
+  async aiSearchRank(query, candidates = []) {
+    if (this.data.enabled === false || !this.data.geminiApiKey || !candidates.length) return [];
+    const model = this.data.model || DEFAULT_GEMINI_MODEL;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
+    const compact = candidates.slice(0, 80).map((c) => ({
+      path: c.path,
+      name: c.name,
+      people: c.people || [],
+      snippet: String(c.snippet || '').slice(0, 140),
+    }));
+    const prompt = [
+      `Search Query: "${query}"`,
+      'Rank and select ONLY relevant matching files from the JSON catalog below based on filename, people tags, OCR, or document snippet meaning.',
+      'Return JSON: {"matches":[{"path":string,"reason":string}]} (max 15 items).',
+      JSON.stringify(compact),
+    ].join('\n');
+
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+      }),
+    });
+    if (!resp.ok) return [];
+    const raw = await resp.json().catch(() => ({}));
+    const txt = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
+    try {
+      const parsed = JSON.parse(txt);
+      return Array.isArray(parsed.matches) ? parsed.matches : [];
+    } catch {
+      return [];
+    }
+  }
+
+  pickMood({ mood = '', randomMood = false } = {}) {
+    if (randomMood || !String(mood || '').trim()) {
+      return AESTHETIC_MOODS[Math.floor(Math.random() * AESTHETIC_MOODS.length)];
+    }
+    return String(mood).trim();
+  }
+
+  async generateLyricsAndMood({ mood = '', randomMood = false, theme = '', title = '', durationSec = 25 } = {}) {
+    const chosenMood = this.pickMood({ mood, randomMood });
+    if (this.data.enabled === false || !this.data.geminiApiKey) {
+      return {
+        mood: chosenMood,
+        lyrics: `Golden moments shining bright\nHeld inside this evening light\nEvery smile we kept along the way\nLives forever in today`,
+        source: 'preset',
+      };
+    }
+    const model = this.data.model || DEFAULT_GEMINI_MODEL;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.data.geminiApiKey)}`;
+    const prompt = [
+      `Write short, poetic, singable highlight-video song lyrics (~${Math.max(4, Math.min(10, Math.round(durationSec / 3)))} short lines) matching this mood/feel: "${chosenMood}".`,
+      title ? `Video Title: ${title}` : '',
+      theme ? `Visual Theme / People / Memory: ${theme}` : '',
+      'Return JSON: {"moodPrompt":string,"lyrics":string} where moodPrompt describes instruments/tempo/feel cleanly and lyrics uses newline breaks.',
+    ].filter(Boolean).join('\n');
+
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.7 },
+      }),
+    });
+    const raw = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw Object.assign(new Error(raw?.error?.message || `Gemini API HTTP ${resp.status}`), { status: resp.status });
+    const txt = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
+    try {
+      const parsed = JSON.parse(txt);
+      return {
+        mood: String(parsed.moodPrompt || chosenMood).trim(),
+        lyrics: String(parsed.lyrics || '').trim(),
+        source: model,
+      };
+    } catch {
+      return { mood: chosenMood, lyrics: txt.trim(), source: model };
+    }
+  }
+
+  async generateMusicTrack({ prompt = '', mood = '', randomMood = false, lyrics = '' } = {}) {
+    this._requireAiReady();
+    const chosenMood = this.pickMood({ mood: prompt || mood, randomMood });
+    const fullPrompt = lyrics
+      ? `${chosenMood}\n\nLyrics to inspire/sing gently:\n${String(lyrics).trim()}`
+      : `${chosenMood}, clean instrumental aesthetic soundtrack, warm mix, no abrupt cutoffs`;
+
+    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': this.data.geminiApiKey,
+      },
+      body: JSON.stringify({
+        model: 'lyria-3.5',
+        input: fullPrompt,
+        response_modalities: ['audio'],
+      }),
+    });
+    const raw = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw Object.assign(new Error(raw?.error?.message || raw?.message || `Lyria Music HTTP ${resp.status}`), { status: resp.status });
+    }
+
+    const chunks = [];
+    let mime = 'audio/mp3';
+    const blocks = [];
+    for (const st of raw?.steps || []) {
+      if (Array.isArray(st?.content)) blocks.push(...st.content);
+    }
+    if (Array.isArray(raw?.outputs)) blocks.push(...raw.outputs);
+
+    for (const item of blocks) {
+      if (item && (item.type === 'audio' || String(item.mime_type || '').startsWith('audio/')) && item.data) {
+        if (item.mime_type) mime = item.mime_type;
+        chunks.push(Buffer.from(item.data, 'base64'));
+      }
+    }
+    if (!chunks.length) {
+      throw Object.assign(new Error('Gemini Lyria did not return inline audio bytes. Try again or use Cloud GPU ACE-Step / uploaded audio.'), { status: 502 });
+    }
+    const ext = mime.includes('wav') ? '.wav' : mime.includes('ogg') || mime.includes('opus') ? '.ogg' : mime.includes('m4a') || mime.includes('aac') ? '.m4a' : '.mp3';
+    return {
+      buf: Buffer.concat(chunks),
+      mime,
+      ext,
+      promptUsed: chosenMood,
+    };
   }
 }
 

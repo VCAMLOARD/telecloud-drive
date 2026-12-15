@@ -1,4 +1,4 @@
-# TeleCloud Drive v1.4.0 — Self-Hosting & User Guide
+# TeleCloud Drive v1.5.0 — Self-Hosting & User Guide
 
 Follow these steps to deploy **TeleCloud Drive** on an Ubuntu Linux cloud VM (such as Oracle Cloud Always-Free Ubuntu) and connect your **Windows 11 Laptop**, **Android Phone**, **Smart Android TV**, **Family Members**, and **WebDAV Explorers**.
 
@@ -93,11 +93,12 @@ Open the **`Vault & 2FA`** tab (bottom bar on Android or top tab in Web Console)
 
 ---
 
-## Part 4: Install & Share Client Apps (v1.4.0)
+## Part 4: Install & Share Client Apps (v1.5.0)
 
 Share these links with your own devices or family members:
 - `https://<your-server-url>/downloads/TeleCloud.apk` (Android Phone & Smart Android TV)
 - `https://<your-server-url>/downloads/TeleCloud-Windows11-VirtualDrive.zip` (Windows 11 PC)
+- `https://<your-server-url>/downloads/TeleCloud_Cloud_GPU_Renderer.ipynb` (Google Colab / Kaggle Cloud GPU Worker)
 - Or from [GitHub Releases](https://github.com/VCAMLOARD/telecloud-drive/releases).
 
 ### A. Android Mobile + Smart Android TV (`TeleCloud.apk`)
@@ -105,7 +106,8 @@ Share these links with your own devices or family members:
 - **Quick Delete & Multi-Select Bulk Delete**: Every list row, grid card, and preview viewer has a red **Delete** button. Tap **`Select`** to check multiple items and bulk-delete them (immediately purging Telegram message chunks too).
 - **Temp Cache & Free Up Phone Space**: Android uploads stream directly in `4 MB` chunks without making whole-file temporary copies. Use **`Settings → Device Temp Cache → Clear Now`** to purge viewer temp files, or **`Auto-Sync → Free Up Phone Space`** (dry-run verified against server SHA-256 hashes & Vault state before removing synced local phone files).
 - **Live Transfer Monitor (`%`, Speed, Elapsed, ETA) & Scheduled Sync**: Watch real-time `%`, `↑/↓` speed, elapsed timer, and smoothed `ETA`, pause/resume/halt anytime, push urgent files over Mobile Data, and schedule daily/weekly backups in `Auto-Sync`.
-- **Deep Word Search & Highlight Video Clips**: Tap **`Index Docs`** in Drive to extract searchable words from PDF, Word, Excel, and Text files (plus image OCR when scanning with Gemini `gemini-4-hydrogen`). Use **`Select -> Clip`** (or **`People -> Clip`**) to build an MP4 highlight video reel directly on your phone.
+- **Highlight Video Clips, Music & Colab/Kaggle Cloud GPU**: In **Web Console (`🎬 Create Clip`)** or **Android (`Select -> Clip` / `People -> Clip`)**, pick **This Device** (Phone/Laptop render) or **Cloud GPU (Colab / Kaggle)**, choose silent, Phone/Laptop uploaded music, Drive audio, **Gemini Lyria 3.5 AI Music** (`🎲 Random Feel`), or **Colab ACE-Step 1.5**, and optionally add custom or **Gemini-written lyric captions**.
+- **Gemini On/Off Toggle & Ask Gemini About Any File**: Toggle **Enable Gemini AI Access** ON/OFF without erasing your key; open any file's menu or preview and tap **✨ Ask Gemini** to summarize or ask specific questions about that file.
 - **App Screen Lock**: Enable a 4–6 digit PIN + Fingerprint/Biometric unlock + auto-lock timeout in **`Settings`**.
 
 ### B. Family Multi-User Accounts (Isolated Workspaces)

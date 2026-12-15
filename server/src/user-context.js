@@ -13,6 +13,7 @@ const { ShareManager } = require('./shares');
 const { ThumbStore } = require('./thumbs');
 const { PeopleAiStore } = require('./people-ai');
 const { ContentSearchStore } = require('./content-search');
+const { RenderQueueStore } = require('./render-queue');
 
 const USERNAME_RE = /^[a-z0-9][a-z0-9_-]{1,23}$/;
 
@@ -94,6 +95,10 @@ class UserWorkspace {
       storage: this.storage,
       thumbs: this.thumbs,
       onMediaAnalyzed: (fp, node, info) => this.contentSearch.appendAiMediaText(fp, node, info),
+      log: (...args) => this.log(`[${this.username}]`, ...args),
+    });
+    this.renderQueue = new RenderQueueStore({
+      dataDir,
       log: (...args) => this.log(`[${this.username}]`, ...args),
     });
   }

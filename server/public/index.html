@@ -54,6 +54,9 @@
           <div id="breadcrumbs" class="breadcrumbs"></div>
           <div class="actions-row">
             <input id="searchInput" class="search-input" placeholder="Search files, words in PDF/Word/Excel, or people...">
+            <label class="check-item pill" style="cursor:pointer" title="Use Gemini AI to rank semantic matches when Gemini AI is ON">
+              <input type="checkbox" id="aiSearchChk"> ✨ AI Search
+            </label>
             <button id="deepSearchIndexBtn" title="Index words inside PDF, Word, Excel, and Text files">🔍 Index Docs</button>
             <select id="sortSelect" class="sort-select" title="Sort items">
               <option value="name_asc">Name (A → Z)</option>
@@ -66,6 +69,7 @@
             <button id="viewModeBtn" title="Toggle List / Icon Grid">⊞ Grid</button>
             <button id="genThumbsBtn" title="Generate cached thumbnails for photos & videos in this folder">🖼️ Thumbnails</button>
             <button id="selectAllBtn" title="Select / Clear All">☑ Select All</button>
+            <button id="webClipBtn" title="Create highlight clip on Laptop or Colab/Kaggle GPU with Music & Lyrics">🎬 Create Clip</button>
             <button id="bulkDeleteBtn" class="danger hidden">🗑️ Delete Selected</button>
             <button id="newFolderBtn">+ New Folder</button>
             <label class="check-item pill" style="cursor:pointer" title="Encrypt files with AES-256-CTR before upload">
@@ -104,8 +108,11 @@
       <section id="peopleTab" class="hidden">
         <div class="grid-2">
           <div class="panel-card">
-            <h2>Gemini AI Face & Person Recognition</h2>
-            <p>Connect your Gemini API key so TeleCloud can recognize people in your photos &amp; videos, group matching faces, let you name them (e.g. <em>Mom</em>, <em>Sister</em>), and filter all matching media in 1 click.</p>
+            <h2>Gemini AI Access, People &amp; Smart Search</h2>
+            <p>Turn Gemini AI ON/OFF anytime without losing your saved API key. When ON, TeleCloud supports person/face grouping, image OCR, "Ask Gemini" about any file, AI lyrics, and Gemini Lyria music.</p>
+            <label class="check-item pill" style="margin-bottom:12px;cursor:pointer">
+              <input type="checkbox" id="aiEnabledChk" checked> ✨ Enable Gemini AI Access
+            </label>
             <div class="field">
               <label>Gemini API Key <span id="aiKeyStatusBadge" style="color:var(--accent)"></span></label>
               <input id="aiGeminiKey" type="password" placeholder="Paste Gemini API key (leave blank to keep saved key)">
@@ -123,6 +130,10 @@
               <button id="scanPeopleBtn" class="warn-btn">✨ Scan Media for People</button>
             </div>
             <div id="aiScanStatusBox" class="code-pill hidden" style="margin-top:12px"></div>
+            <hr style="border-color:var(--border);margin:14px 0">
+            <h3 style="margin:0 0 6px">Free Cloud GPU Worker (Colab / Kaggle)</h3>
+            <p style="font-size:13px">Download our ready-to-run GPU notebook for rendering HD Highlight Clips &amp; ACE-Step 1.5 AI songs on free Colab T4 or Kaggle GPUs with zero VM RAM load.</p>
+            <a href="/downloads/TeleCloud_Cloud_GPU_Renderer.ipynb"><button type="button">☁️ Download Cloud GPU Notebook (.ipynb)</button></a>
           </div>
 
           <div class="panel-card">
@@ -411,7 +422,7 @@
             </div>
           </div>
           <div class="panel-card">
-            <h2>Download &amp; Share Native Apps (v1.4.0)</h2>
+            <h2>Download &amp; Share Native Apps (v1.5.0)</h2>
             <p>Install on Android Phone, Smart Android TV (Mi Box), or Windows 11 Laptop (Icedrive-style T:\ Virtual Drive). Copy the links below to share with family or transfer to your PC.</p>
             <div style="display:flex;flex-direction:column;gap:10px">
               <div style="display:flex;gap:8px">
@@ -464,12 +475,14 @@
       <div class="modal-head">
         <strong id="previewTitle">Preview</strong>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="previewAskAiBtn">✨ Ask Gemini</button>
           <button id="previewPeopleBtn">👤 Tag People</button>
           <button id="previewSaveBtn">⬇️ Save to Device</button>
           <button id="previewDelBtn" class="danger">🗑️ Delete</button>
           <button id="previewCloseBtn">✕ Close</button>
         </div>
       </div>
+      <div id="previewAiBox" class="hidden" style="padding:10px 14px;background:rgba(56,189,248,.12);border-bottom:1px solid var(--border);font-size:13px;white-space:pre-wrap"></div>
       <div class="modal-body" id="previewBody"></div>
     </div>
   </div>
@@ -516,6 +529,102 @@
             <button id="copyShareWithPassBtn" class="hidden" style="flex:1">🔑 Copy Link + Password</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- HIGHLIGHT VIDEO CLIP CREATOR MODAL -->
+  <div id="clipModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong>🎬 Create Highlight Video Clip &amp; Music</strong>
+        <button id="clipCloseBtn">✕</button>
+      </div>
+      <div class="modal-body" style="max-height:80vh;overflow-y:auto">
+        <p id="clipItemsSummary" style="font-size:13px;color:var(--accent)"></p>
+        <div class="grid-2">
+          <div class="field">
+            <label>Where to Render</label>
+            <select id="clipRenderTarget">
+              <option value="laptop">💻 Render on This Laptop (Browser Canvas — Zero VM Load)</option>
+              <option value="colab">☁️ Send to Cloud GPU Queue (Google Colab Free T4)</option>
+              <option value="kaggle">☁️ Send to Cloud GPU Queue (Kaggle Free GPU)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Clip Title</label>
+            <input id="clipTitleInput" placeholder="My_Highlight_Reel">
+          </div>
+          <div class="field">
+            <label>Seconds Per Photo</label>
+            <input id="clipPhotoSec" type="number" min="1.5" max="8" step="0.5" value="3">
+          </div>
+          <div class="field">
+            <label>Max Seconds Per Video</label>
+            <input id="clipVideoSec" type="number" min="2" max="15" step="1" value="5">
+          </div>
+        </div>
+
+        <hr style="border-color:var(--border);margin:12px 0">
+        <div class="grid-2">
+          <div class="field">
+            <label>Music / Soundtrack Source</label>
+            <select id="clipMusicMode">
+              <option value="none">🔇 No Music / Silent</option>
+              <option value="local_file">🎵 Upload Music File from Laptop (MP3/M4A/WAV)</option>
+              <option value="drive_file">☁️ Use Audio File Already in TeleCloud Drive</option>
+              <option value="gemini_lyria">✨ AI Generate Music with Gemini (Lyria 3.5)</option>
+              <option value="colab_acestep">🎸 AI Generate Song + Vocals on Colab/Kaggle GPU (ACE-Step 1.5)</option>
+            </select>
+          </div>
+          <div id="clipLocalAudioWrap" class="field hidden">
+            <label>Choose Audio File (.mp3 / .m4a / .wav / .ogg)</label>
+            <input id="clipLocalAudioFile" type="file" accept="audio/*">
+          </div>
+          <div id="clipDriveAudioWrap" class="field hidden">
+            <label>TeleCloud Audio Path (e.g. /Music/chill.mp3)</label>
+            <input id="clipDriveAudioPath" placeholder="/Music/song.mp3">
+          </div>
+          <div id="clipMoodWrap" class="field hidden">
+            <label>Music Style / Aesthetic Feel</label>
+            <div style="display:flex;gap:8px">
+              <input id="clipMoodInput" placeholder="e.g. Warm golden-hour lo-fi acoustic chill">
+              <button id="clipRandomMoodBtn" type="button">🎲 Random Feel</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="clipLyricsSection" class="field hidden">
+          <label>Lyrics &amp; Captions Option</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <select id="clipLyricsMode" style="flex:1;min-width:180px">
+              <option value="none">Instrumental / No Lyrics</option>
+              <option value="custom">Write Custom Lyrics</option>
+              <option value="gemini">✨ Use Gemini AI to Write Aesthetic Lyrics</option>
+            </select>
+            <button id="clipGenLyricsBtn" type="button">✨ Generate Lyrics Preview</button>
+          </div>
+          <textarea id="clipLyricsText" rows="3" style="width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:8px" placeholder="Optional song lyrics or aesthetic captions..."></textarea>
+          <label class="check-item" style="margin-top:6px"><input type="checkbox" id="clipBurnLyricsChk" checked> Show aesthetic lyric captions at bottom of video</label>
+        </div>
+
+        <div style="display:flex;gap:14px;flex-wrap:wrap;margin:10px 0">
+          <label class="check-item"><input type="checkbox" id="clipEncryptChk"> 🔒 Encrypt finished clip with Vault</label>
+          <label class="check-item"><input type="checkbox" id="clipDownloadLocalChk" checked> ⬇️ Also save copy to Laptop Downloads</label>
+        </div>
+
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <button id="clipStartBtn" class="primary">🚀 Start Creating Highlight Clip</button>
+          <a href="/downloads/TeleCloud_Cloud_GPU_Renderer.ipynb"><button type="button">📓 Download Colab/Kaggle Worker (.ipynb)</button></a>
+        </div>
+        <div id="clipProgressBox" class="code-pill hidden" style="margin-top:12px"></div>
+
+        <hr style="border-color:var(--border);margin:14px 0">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h3 style="margin:0">Cloud GPU Render Queue</h3>
+          <button id="refreshRenderJobsBtn" type="button" style="padding:4px 10px;font-size:12px">↻ Refresh Queue</button>
+        </div>
+        <div id="renderJobsList" style="margin-top:8px"></div>
       </div>
     </div>
   </div>

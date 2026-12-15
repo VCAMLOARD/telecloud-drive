@@ -117,9 +117,9 @@ function serveStaticFile(req, res, pathname) {
   const headers = {
     'Content-Type': ext === '.css' ? 'text/css; charset=utf-8' : mime,
     'Content-Length': st.size,
-    'Cache-Control': ['.html', '.js', '.css', '.apk', '.zip'].includes(ext) ? 'no-cache' : 'public, max-age=300',
+    'Cache-Control': ['.html', '.js', '.css', '.apk', '.zip', '.ipynb'].includes(ext) ? 'no-cache' : 'public, max-age=300',
   };
-  if (ext === '.apk' || ext === '.zip') {
+  if (ext === '.apk' || ext === '.zip' || ext === '.ipynb') {
     headers['Content-Disposition'] = `attachment; filename="${path.basename(safePath)}"`;
   }
   res.writeHead(200, headers);
@@ -148,7 +148,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.4.0',
+      version: '1.5.0',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -208,7 +208,7 @@ async function handleApi(req, res, u) {
 
   const ws = authRes.ws;
   await ws.ensureBooted();
-  const { auth, cfg, index, storage, uploads, vaultRecovery, shares, thumbs, peopleAi, contentSearch } = ws;
+  const { auth, cfg, index, storage, uploads, vaultRecovery, shares, thumbs, peopleAi, contentSearch, renderQueue } = ws;
 
   if (req.method === 'GET' && pathname === '/api/status') {
     return sendJson(res, 200, {
@@ -555,6 +555,36 @@ async function handleApi(req, res, u) {
         }
       }
     }
+    if (u.searchParams.get('ai') === '1' && q.trim() && peopleAi.data.enabled !== false && peopleAi.data.geminiApiKey) {
+      const candidates = [];
+      for (const n of index.nodes.values()) {
+        if (n.type !== 'file') continue;
+        if (root !== '/' && !keyOf(n.path).startsWith(keyOf(root) + '/')) continue;
+        const rec = contentSearch.docs[keyOf(n.path)];
+        const snippet = rec && !rec.encrypted ? rec.text : '';
+        candidates.push({
+          path: n.path,
+          name: baseOf(n.path),
+          people: peopleAi.getFilePeople(n.path).map((x) => x.name),
+          snippet,
+        });
+      }
+      const aiHits = await peopleAi.aiSearchRank(q, candidates).catch(() => []);
+      for (const hit of aiHits) {
+        const node = index.get(hit.path);
+        if (!node || node.type !== 'file') continue;
+        const k = keyOf(node.path);
+        const existing = byKey.get(k);
+        if (existing) {
+          if (!existing.matchSnippet && hit.reason) existing.matchSnippet = `AI: ${hit.reason}`;
+        } else {
+          const entry = formatEntry(node, ws, orig);
+          entry.matchType = 'ai';
+          entry.matchSnippet = hit.reason ? `AI: ${hit.reason}` : 'Matched by Gemini AI';
+          byKey.set(k, entry);
+        }
+      }
+    }
     return sendJson(res, 200, { query: q, deep, entries: [...byKey.values()] });
   }
 
@@ -601,7 +631,103 @@ async function handleApi(req, res, u) {
 
   if (req.method === 'POST' && pathname === '/api/ai/config') {
     const body = await readJsonBody(req);
-    return sendJson(res, 200, peopleAi.setConfig({ apiKey: body.apiKey, model: body.model }));
+    return sendJson(res, 200, peopleAi.setConfig({
+      apiKey: body.apiKey,
+      model: body.model,
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+    }));
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/file/ask') {
+    const body = await readJsonBody(req);
+    const ans = await peopleAi.askAboutFile(body.path, body.question || body.prompt, { contentSearch });
+    return sendJson(res, 200, ans);
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/lyrics') {
+    const body = await readJsonBody(req);
+    const out = await peopleAi.generateLyricsAndMood({
+      mood: body.mood,
+      randomMood: Boolean(body.randomMood),
+      theme: body.theme,
+      title: body.title,
+      durationSec: Number(body.durationSec || 25),
+    });
+    return sendJson(res, 200, out);
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/music') {
+    const body = await readJsonBody(req);
+    const gen = await peopleAi.generateMusicTrack({
+      prompt: body.prompt,
+      mood: body.mood,
+      randomMood: Boolean(body.randomMood),
+      lyrics: body.lyrics,
+    });
+    const savePath = norm(body.savePath || `/Highlights/AI_Music_${Date.now()}${gen.ext}`);
+    const initRes = uploads.init({
+      targetPath: savePath,
+      size: gen.buf.length,
+      mtime: Date.now(),
+      mime: gen.mime,
+      encrypt: Boolean(body.encrypt),
+    });
+    try {
+      await uploads.writeBuffer(initRes.uploadId, gen.buf, 0);
+      const node = await uploads.complete(initRes.uploadId);
+      const orig = originOf(req);
+      const entry = formatEntry(node, ws, orig);
+      const st = auth.signStreamToken(node.path);
+      return sendJson(res, 200, {
+        ok: true,
+        promptUsed: gen.promptUsed,
+        entry,
+        streamUrl: `${orig}/api/stream?path=${encodeURIComponent(node.path)}&st=${encodeURIComponent(st)}&u=${encodeURIComponent(ws.username)}`,
+      });
+    } catch (e) {
+      await uploads.abort(initRes.uploadId).catch(() => {});
+      throw e;
+    }
+  }
+
+  // ---------- Cloud GPU Render Queue (Colab / Kaggle Workers) ----------
+  if (req.method === 'GET' && pathname === '/api/render/jobs') {
+    return sendJson(res, 200, { jobs: renderQueue.listJobs() });
+  }
+  if (req.method === 'POST' && pathname === '/api/render/jobs') {
+    const body = await readJsonBody(req);
+    const job = renderQueue.createJob(body);
+    return sendJson(res, 201, { ok: true, job });
+  }
+  if (req.method === 'GET' && pathname === '/api/render/jobs/next') {
+    const job = renderQueue.claimNextJob(u.searchParams.get('worker') || 'colab');
+    if (!job) return sendJson(res, 200, { job: null });
+    const orig = originOf(req);
+    const itemUrls = job.items.map((ip) => {
+      const n = index.get(ip);
+      const st = auth.signStreamToken(ip);
+      return {
+        path: ip,
+        name: n ? baseOf(n.path) : ip.split('/').pop(),
+        streamUrl: `${orig}/api/stream?path=${encodeURIComponent(ip)}&st=${encodeURIComponent(st)}&u=${encodeURIComponent(ws.username)}`,
+      };
+    });
+    let musicUrl = '';
+    if (job.musicPath) {
+      const stM = auth.signStreamToken(job.musicPath);
+      musicUrl = `${orig}/api/stream?path=${encodeURIComponent(job.musicPath)}&st=${encodeURIComponent(stM)}&u=${encodeURIComponent(ws.username)}`;
+    }
+    return sendJson(res, 200, { job: { ...job, itemUrls, musicUrl } });
+  }
+  const renderUpdateMatch = /^\/api\/render\/jobs\/([a-zA-Z0-9_-]+)\/update$/.exec(pathname);
+  if (req.method === 'POST' && renderUpdateMatch) {
+    const body = await readJsonBody(req);
+    const job = renderQueue.updateJob(renderUpdateMatch[1], body);
+    return sendJson(res, 200, { ok: true, job });
+  }
+  const renderDelMatch = /^\/api\/render\/jobs\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+  if (req.method === 'DELETE' && renderDelMatch) {
+    return sendJson(res, 200, { ok: renderQueue.deleteJob(renderDelMatch[1]) });
   }
 
   if (req.method === 'GET' && pathname === '/api/ai/people') {
@@ -1026,7 +1152,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.4.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.0 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 }
 

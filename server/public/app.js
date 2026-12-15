@@ -501,6 +501,14 @@ function renderEntries(entries) {
     bShare.onclick = () => openShareModal(e.path);
     btns.appendChild(bShare);
 
+    if (e.type === 'file') {
+      const bAsk = document.createElement('button');
+      bAsk.textContent = '✨ Ask';
+      bAsk.title = 'Ask Gemini AI about this file';
+      bAsk.onclick = () => askGeminiAboutFile(e.path, true);
+      btns.appendChild(bAsk);
+    }
+
     const bMove = document.createElement('button');
     bMove.textContent = 'Move / Rename';
     bMove.onclick = () => movePrompt(e);
@@ -533,10 +541,32 @@ async function openPreview(entry) {
     const signed = await api('/api/fs/sign', { method: 'POST', json: { path: entry.path } });
     activePreviewPath = entry.path;
     $('previewTitle').textContent = entry.name;
+    $('previewAiBox').classList.add('hidden');
+    $('previewAiBox').textContent = '';
     $('previewBody').innerHTML = `<iframe class="preview-frame" src="${signed.previewUrl}"></iframe>`;
     $('previewModal').classList.remove('hidden');
   } catch (err) {
     toast(err.message);
+  }
+}
+
+async function askGeminiAboutFile(filePath, showAlert = false) {
+  const q = prompt(`Ask Gemini AI about "${filePath}":\n(Leave empty to summarize or extract key details)`);
+  if (q === null) return;
+  try {
+    toast('Asking Gemini AI...');
+    const res = await api('/api/ai/file/ask', {
+      method: 'POST',
+      json: { path: filePath, question: q },
+    });
+    if (!showAlert && activePreviewPath === filePath && !$('previewModal').classList.contains('hidden')) {
+      $('previewAiBox').textContent = `✨ Gemini (${res.model}):\n${res.answer}`;
+      $('previewAiBox').classList.remove('hidden');
+    } else {
+      alert(`✨ Gemini (${res.model}) on ${filePath}:\n\n${res.answer}`);
+    }
+  } catch (err) {
+    toast(err.message, 5000);
   }
 }
 
@@ -988,20 +1018,24 @@ $('urgentFileInput').onchange = (ev) => {
 };
 
 let searchT = null;
+async function runDriveSearch() {
+  const q = $('searchInput').value.trim();
+  if (!q) return loadDir(currentPath);
+  const ai = $('aiSearchChk')?.checked ? '1' : '0';
+  const data = await api(`/api/fs/search?q=${encodeURIComponent(q)}&path=/&deep=1&ai=${ai}`);
+  renderEntries(data.entries);
+}
 $('searchInput').oninput = () => {
   clearTimeout(searchT);
-  searchT = setTimeout(async () => {
-    const q = $('searchInput').value.trim();
-    if (!q) return loadDir(currentPath);
-    const data = await api(`/api/fs/search?q=${encodeURIComponent(q)}&path=/`);
-    renderEntries(data.entries);
-  }, 250);
+  searchT = setTimeout(() => runDriveSearch().catch((e) => toast(e.message)), 250);
 };
+$('aiSearchChk').onchange = () => { if ($('searchInput').value.trim()) runDriveSearch().catch((e) => toast(e.message)); };
 
 $('previewCloseBtn').onclick = () => {
   $('previewModal').classList.add('hidden');
   $('previewBody').innerHTML = '';
 };
+$('previewAskAiBtn').onclick = () => { if (activePreviewPath) askGeminiAboutFile(activePreviewPath, false); };
 $('previewSaveBtn').onclick = () => { if (activePreviewPath) saveFile(activePreviewPath); };
 $('previewDelBtn').onclick = async () => {
   if (!activePreviewPath) return;
@@ -1418,7 +1452,9 @@ $('genThumbsBtn').onclick = async () => {
 };
 
 function renderAiStatus(ai) {
-  $('aiKeyStatusBadge').textContent = ai.hasKey ? `(Saved: ${ai.keyMasked})` : '(Not set)';
+  const on = ai.enabled !== false;
+  if ($('aiEnabledChk')) $('aiEnabledChk').checked = on;
+  $('aiKeyStatusBadge').textContent = `${on ? '🟢 ON' : '🔴 OFF'} • ` + (ai.hasKey ? `Saved: ${ai.keyMasked}` : 'No Key');
   if (ai.model) $('aiGeminiModel').value = ai.model;
   const sp = ai.scanProgress || {};
   const box = $('aiScanStatusBox');
@@ -1515,6 +1551,14 @@ function renderPeopleGrid() {
     bView.style.padding = '4px 8px';
     bView.style.fontSize = '12px';
     bView.onclick = () => filterByPerson(p.id);
+    const bClip = document.createElement('button');
+    bClip.textContent = '🎬 Clip';
+    bClip.style.padding = '4px 8px';
+    bClip.style.fontSize = '12px';
+    bClip.onclick = async () => {
+      const res = await api(`/api/ai/people?personId=${encodeURIComponent(p.id)}`);
+      openClipModal(res.files || [], `${p.name}_Reel`);
+    };
     const bRename = document.createElement('button');
     bRename.textContent = 'Rename';
     bRename.style.padding = '4px 8px';
@@ -1526,7 +1570,7 @@ function renderPeopleGrid() {
       toast(`Renamed to ${next.trim()}`);
       await loadPeople();
     };
-    btnRow.append(bView, bRename);
+    btnRow.append(bView, bClip, bRename);
     card.append(img, title, meta, btnRow);
     grid.appendChild(card);
   }
@@ -1554,12 +1598,19 @@ async function filterByPerson(personId) {
 $('saveAiConfigBtn').onclick = async () => {
   try {
     const keyVal = $('aiGeminiKey').value.trim();
-    const body = { model: $('aiGeminiModel').value };
+    const body = { model: $('aiGeminiModel').value, enabled: Boolean($('aiEnabledChk')?.checked) };
     if (keyVal) body.apiKey = keyVal;
     const st = await api('/api/ai/config', { method: 'POST', json: body });
     $('aiGeminiKey').value = '';
     renderAiStatus(st);
-    toast('Gemini AI settings saved!');
+    toast(`Gemini AI saved (${st.enabled ? 'ENABLED' : 'DISABLED'})!`);
+  } catch (err) { toast(err.message, 4500); }
+};
+$('aiEnabledChk').onchange = async () => {
+  try {
+    const st = await api('/api/ai/config', { method: 'POST', json: { enabled: $('aiEnabledChk').checked } });
+    renderAiStatus(st);
+    toast(st.enabled ? 'Gemini AI Access enabled' : 'Gemini AI Access paused (API key preserved)');
   } catch (err) { toast(err.message, 4500); }
 };
 $('scanPeopleBtn').onclick = async () => {
@@ -1735,6 +1786,387 @@ $('createUserBtn').onclick = async () => {
     toast(`Family account created (${storageMode === 'shared' ? 'Shared Host Telegram' : 'Own Telegram'})!`);
     await loadUsers();
   } catch (err) { toast(err.message, 5000); }
+};
+
+const RANDOM_AESTHETIC_MOODS = [
+  'Warm golden-hour lo-fi acoustic chill beats with soft piano & vinyl glow',
+  'Dreamy sunlit indie folk guitar & nostalgic memories',
+  'Uplifting cinematic strings with warm analog synth breeze',
+  'Mellow Indian indie acoustic guitar & gentle bansuri lo-fi chill',
+  'Soft sunset synthwave roadtrip with gentle warm pads',
+  'Cozy rainy cafe acoustic fingerstyle & light Rhodes chords',
+];
+
+let clipSelectedItems = [];
+let clipBusy = false;
+
+function updateClipUiVisibility() {
+  const mode = $('clipMusicMode').value;
+  $('clipLocalAudioWrap').classList.toggle('hidden', mode !== 'local_file');
+  $('clipDriveAudioWrap').classList.toggle('hidden', mode !== 'drive_file');
+  const isAi = mode === 'gemini_lyria' || mode === 'colab_acestep';
+  $('clipMoodWrap').classList.toggle('hidden', !isAi);
+  $('clipLyricsSection').classList.toggle('hidden', mode === 'none');
+}
+
+async function loadRenderJobs() {
+  try {
+    const res = await api('/api/render/jobs');
+    const box = $('renderJobsList');
+    box.innerHTML = '';
+    const jobs = res.jobs || [];
+    if (!jobs.length) {
+      box.innerHTML = '<p style="font-size:12px;color:var(--muted)">No Cloud GPU render jobs queued yet.</p>';
+      return;
+    }
+    for (const j of jobs.slice(0, 12)) {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+      row.style.background = 'var(--card)';
+      row.style.borderRadius = '8px';
+      row.style.marginBottom = '6px';
+      const badgeColor = j.status === 'done' ? '#4ade80' : j.status === 'failed' ? '#fca5a5' : '#38bdf8';
+      row.innerHTML = `
+        <div><strong>🎬 ${j.title}</strong> <span class="pill" style="color:${badgeColor}">${j.status.toUpperCase()}</span> <span class="file-meta">(${j.targetWorker} • ${j.musicMode})</span>
+          <div class="file-meta">${j.progressNote || j.error || ''}</div>
+        </div>
+      `;
+      const btn = document.createElement('button');
+      btn.textContent = 'Delete';
+      btn.onclick = async () => {
+        await api(`/api/render/jobs/${encodeURIComponent(j.id)}`, { method: 'DELETE' });
+        await loadRenderJobs();
+      };
+      row.appendChild(btn);
+      box.appendChild(row);
+    }
+  } catch {}
+}
+
+function openClipModal(items = null, suggestedTitle = '') {
+  let pool = items && items.length ? items : currentEntries.filter((e) => selectedPaths.has(e.path));
+  if (!pool.length) pool = currentEntries;
+  pool = pool.filter((e) => e.type === 'file' && (IMAGE_EXTS.has(extOf(e.name)) || VIDEO_EXTS.has(extOf(e.name)))).slice(0, 16);
+  if (!pool.length) {
+    return toast('Open a folder or select at least 1 photo or video first!');
+  }
+  clipSelectedItems = pool;
+  const d = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  $('clipTitleInput').value = suggestedTitle || `Highlight_${d}`;
+  $('clipItemsSummary').textContent = `Selected ${pool.length} photo/video(s): ${pool.slice(0, 4).map((x) => x.name).join(', ')}${pool.length > 4 ? '...' : ''}`;
+  $('clipProgressBox').classList.add('hidden');
+  updateClipUiVisibility();
+  loadRenderJobs();
+  $('clipModal').classList.remove('hidden');
+}
+
+$('webClipBtn').onclick = () => openClipModal();
+$('clipCloseBtn').onclick = () => { if (!clipBusy) $('clipModal').classList.add('hidden'); };
+$('clipMusicMode').onchange = updateClipUiVisibility;
+$('refreshRenderJobsBtn').onclick = loadRenderJobs;
+$('clipRandomMoodBtn').onclick = () => {
+  $('clipMoodInput').value = RANDOM_AESTHETIC_MOODS[Math.floor(Math.random() * RANDOM_AESTHETIC_MOODS.length)];
+};
+
+$('clipGenLyricsBtn').onclick = async () => {
+  try {
+    const mood = $('clipMoodInput').value.trim();
+    const res = await api('/api/ai/lyrics', {
+      method: 'POST',
+      json: {
+        mood,
+        randomMood: !mood,
+        title: $('clipTitleInput').value.trim(),
+        theme: clipSelectedItems.map((x) => x.name).join(', ').slice(0, 160),
+      },
+    });
+    if (res.mood && !$('clipMoodInput').value.trim()) $('clipMoodInput').value = res.mood;
+    if (res.lyrics) $('clipLyricsText').value = res.lyrics;
+    $('clipLyricsMode').value = 'gemini';
+    toast('Generated aesthetic lyrics!');
+  } catch (err) { toast(err.message, 4500); }
+};
+
+async function uploadSingleBlobToPath(remotePath, blobOrFile, mime, encrypt) {
+  const init = await api('/api/upload/init', {
+    method: 'POST',
+    json: { path: remotePath, size: blobOrFile.size, mtime: Date.now(), mime: mime || blobOrFile.type, encrypt },
+  });
+  const chunkSize = init.chunkSizeHint || 6 * 1024 * 1024;
+  for (let off = 0; off < blobOrFile.size; off += chunkSize) {
+    const slice = blobOrFile.slice(off, Math.min(blobOrFile.size, off + chunkSize));
+    await putChunkWithProgress(`/api/upload/${init.uploadId}/chunk?offset=${off}`, slice, () => {});
+  }
+  await api(`/api/upload/${init.uploadId}/complete`, { method: 'POST', json: {} });
+}
+
+function drawCanvasCaption(ctx, W, H, titleText, lyricLine) {
+  const txt = lyricLine || titleText;
+  if (!txt) return;
+  ctx.save();
+  ctx.font = '600 22px system-ui, sans-serif';
+  const metrics = ctx.measureText(txt);
+  const bw = Math.min(W - 80, metrics.width + 44);
+  const bx = (W - bw) / 2;
+  const by = H - 72;
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.72)';
+  ctx.beginPath();
+  ctx.roundRect(bx, by, bw, 42, 16);
+  ctx.fill();
+  ctx.fillStyle = '#f8fafc';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(txt.slice(0, 64), W / 2, by + 21);
+  ctx.restore();
+}
+
+async function renderHighlightInBrowser({ items, title, photoSec, videoSec, audioBlob, lyricLines, burnLyrics, setProg }) {
+  const W = 1280;
+  const H = 720;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  const stream = canvas.captureStream(24);
+
+  let audioCtx = null;
+  let audioSrc = null;
+  if (audioBlob) {
+    try {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const arr = await audioBlob.arrayBuffer();
+      const decoded = await audioCtx.decodeAudioData(arr);
+      audioSrc = audioCtx.createBufferSource();
+      audioSrc.buffer = decoded;
+      audioSrc.loop = true;
+      const dest = audioCtx.createMediaStreamDestination();
+      audioSrc.connect(dest);
+      const track = dest.stream.getAudioTracks()[0];
+      if (track) stream.addTrack(track);
+      audioSrc.start(0);
+    } catch (e) {
+      setProg(`Audio mix warning (${e.message}), rendering video track...`);
+    }
+  }
+
+  const mimePref = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
+    .find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+  const chunks = [];
+  const recorder = mimePref ? new MediaRecorder(stream, { mimeType: mimePref, videoBitsPerSecond: 2_600_000 }) : new MediaRecorder(stream);
+  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+  const stopDone = new Promise((res) => { recorder.onstop = res; });
+  recorder.start(250);
+
+  const totalEstimatedSec = items.reduce((acc, it) => acc + (IMAGE_EXTS.has(extOf(it.name)) ? photoSec : videoSec), 0);
+  const startAll = performance.now();
+
+  const pickLyric = () => {
+    if (!burnLyrics || !lyricLines.length) return '';
+    const el = (performance.now() - startAll) / 1000;
+    const idx = Math.min(lyricLines.length - 1, Math.floor((el / Math.max(1, totalEstimatedSec)) * lyricLines.length));
+    return lyricLines[idx] || '';
+  };
+
+  try {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      setProg(`Downloading & rendering ${i + 1}/${items.length}: ${it.name}`);
+      const signed = await api('/api/fs/sign', { method: 'POST', json: { path: it.path } });
+      if (IMAGE_EXTS.has(extOf(it.name))) {
+        const resp = await fetch(signed.streamUrl);
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        try {
+          const img = await new Promise((res, rej) => {
+            const im = new Image();
+            im.onload = () => res(im);
+            im.onerror = rej;
+            im.src = url;
+          });
+          const endAt = performance.now() + photoSec * 1000;
+          const slideStart = performance.now();
+          while (performance.now() < endAt) {
+            const t = Math.min(1, (performance.now() - slideStart) / (photoSec * 1000));
+            const zoom = 1 + 0.1 * t;
+            const scale = Math.min(W / img.width, H / img.height) * zoom;
+            const dw = img.width * scale;
+            const dh = img.height * scale;
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, W, H);
+            ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+            drawCanvasCaption(ctx, W, H, i === 0 && t < 0.7 ? title : '', pickLyric());
+            await new Promise((r) => setTimeout(r, 40));
+          }
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      } else {
+        const vid = document.createElement('video');
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.crossOrigin = 'anonymous';
+        vid.src = signed.streamUrl;
+        await new Promise((res, rej) => {
+          vid.onloadedmetadata = res;
+          vid.onerror = rej;
+        });
+        await vid.play().catch(() => {});
+        const capMs = Math.min((vid.duration || videoSec) * 1000, videoSec * 1000);
+        const endAt = performance.now() + capMs;
+        while (performance.now() < endAt && !vid.ended) {
+          const scale = Math.min(W / Math.max(1, vid.videoWidth), H / Math.max(1, vid.videoHeight));
+          const dw = vid.videoWidth * scale;
+          const dh = vid.videoHeight * scale;
+          ctx.fillStyle = '#000';
+          ctx.fillRect(0, 0, W, H);
+          ctx.drawImage(vid, (W - dw) / 2, (H - dh) / 2, dw, dh);
+          drawCanvasCaption(ctx, W, H, i === 0 ? title : '', pickLyric());
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        vid.pause();
+        vid.src = '';
+      }
+    }
+  } finally {
+    if (audioSrc) try { audioSrc.stop(); } catch {}
+    if (audioCtx) try { await audioCtx.close(); } catch {}
+    recorder.stop();
+    await stopDone;
+  }
+  const outMime = recorder.mimeType || 'video/webm';
+  const ext = outMime.includes('mp4') ? 'mp4' : 'webm';
+  return { blob: new Blob(chunks, { type: outMime }), mime: outMime, ext };
+}
+
+$('clipStartBtn').onclick = async () => {
+  if (clipBusy || !clipSelectedItems.length) return;
+  const target = $('clipRenderTarget').value;
+  const title = $('clipTitleInput').value.trim() || 'Highlight_Reel';
+  const photoSeconds = Number($('clipPhotoSec').value || 3);
+  const videoMaxSeconds = Number($('clipVideoSec').value || 5);
+  const musicMode = $('clipMusicMode').value;
+  const mood = $('clipMoodInput').value.trim();
+  const lyricsMode = $('clipLyricsMode').value;
+  let lyricsText = $('clipLyricsText').value.trim();
+  const burnLyricsOverlay = Boolean($('clipBurnLyricsChk').checked);
+  const encrypt = Boolean($('clipEncryptChk').checked);
+  const saveLocal = Boolean($('clipDownloadLocalChk').checked);
+
+  const box = $('clipProgressBox');
+  const setProg = (txt) => {
+    box.textContent = txt;
+    box.classList.remove('hidden');
+  };
+
+  clipBusy = true;
+  $('clipStartBtn').disabled = true;
+  try {
+    if (target === 'colab' || target === 'kaggle') {
+      let resolvedMusicMode = musicMode;
+      let musicPath = $('clipDriveAudioPath').value.trim();
+      if (musicMode === 'local_file') {
+        const f = $('clipLocalAudioFile').files?.[0];
+        if (!f) throw new Error('Pick a music file from your laptop first.');
+        musicPath = `/Highlights/BGM_${Date.now()}_${f.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+        setProg(`Uploading music file ${f.name} for Cloud GPU...`);
+        await uploadSingleBlobToPath(musicPath, f, f.type || 'audio/mpeg', encrypt);
+        resolvedMusicMode = 'drive_file';
+      }
+      setProg('Submitting job to Cloud GPU Render Queue...');
+      const res = await api('/api/render/jobs', {
+        method: 'POST',
+        json: {
+          title,
+          items: clipSelectedItems.map((x) => x.path),
+          photoSeconds,
+          videoMaxSeconds,
+          musicMode: resolvedMusicMode,
+          musicPath,
+          musicMood: mood,
+          randomMood: !mood,
+          lyricsMode,
+          lyricsText,
+          burnLyricsOverlay,
+          outputFolder: currentPath === '/' ? '/Highlights' : currentPath,
+          encrypt,
+          targetWorker: target,
+        },
+      });
+      setProg(`Queued job ${res.job.id}! Open our Colab/Kaggle Worker Notebook (.ipynb) and click Run All to render on free Cloud GPU.`);
+      await loadRenderJobs();
+      toast('Highlight job sent to Cloud GPU Queue!');
+      return;
+    }
+
+    if (musicMode === 'colab_acestep') {
+      throw new Error('ACE-Step 1.5 AI song synthesis runs on Colab/Kaggle GPU — switch "Where to Render" to Colab or Kaggle above, or pick Gemini Lyria / local audio.');
+    }
+
+    const totalSecEst = clipSelectedItems.reduce((a, x) => a + (IMAGE_EXTS.has(extOf(x.name)) ? photoSeconds : videoMaxSeconds), 0);
+    if (lyricsMode === 'gemini' && !lyricsText) {
+      setProg('Asking Gemini to write aesthetic lyrics...');
+      const lr = await api('/api/ai/lyrics', {
+        method: 'POST',
+        json: { mood, randomMood: !mood, title, durationSec: totalSecEst },
+      });
+      lyricsText = lr.lyrics || '';
+      if (lyricsText) $('clipLyricsText').value = lyricsText;
+    }
+
+    let audioBlob = null;
+    if (musicMode === 'local_file') {
+      const f = $('clipLocalAudioFile').files?.[0];
+      if (!f) throw new Error('Pick a music file from your laptop first.');
+      audioBlob = f;
+    } else if (musicMode === 'drive_file') {
+      const mp = $('clipDriveAudioPath').value.trim();
+      if (!mp) throw new Error('Enter the TeleCloud audio path (e.g. /Music/song.mp3).');
+      setProg(`Loading audio ${mp}...`);
+      const signed = await api('/api/fs/sign', { method: 'POST', json: { path: mp } });
+      audioBlob = await (await fetch(signed.streamUrl)).blob();
+    } else if (musicMode === 'gemini_lyria') {
+      setProg('Generating AI music track with Gemini Lyria 3.5...');
+      const am = await api('/api/ai/music', {
+        method: 'POST',
+        json: { mood, randomMood: !mood, lyrics: lyricsText, encrypt: false },
+      });
+      audioBlob = await (await fetch(am.streamUrl)).blob();
+    }
+
+    const lyricLines = lyricsText.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('['));
+    const rendered = await renderHighlightInBrowser({
+      items: clipSelectedItems,
+      title,
+      photoSec: photoSeconds,
+      videoSec: videoMaxSeconds,
+      audioBlob,
+      lyricLines,
+      burnLyrics: burnLyricsOverlay,
+      setProg,
+    });
+
+    const safeTitle = title.replace(/[^a-zA-Z0-9_-]/g, '_') || 'Highlight';
+    const baseDir = currentPath === '/' ? '/Highlights' : currentPath;
+    const remoteDest = `${baseDir}/${safeTitle}_${Date.now()}.${rendered.ext}`;
+    setProg(`Uploading rendered clip to ${remoteDest}...`);
+    await uploadSingleBlobToPath(remoteDest, rendered.blob, rendered.mime, encrypt);
+
+    if (saveLocal) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(rendered.blob);
+      a.download = `${safeTitle}.${rendered.ext}`;
+      a.click();
+    }
+    setProg(`Done! Uploaded to ${remoteDest}`);
+    toast(`Highlight clip uploaded to ${remoteDest}!`);
+    await loadDir(currentPath);
+  } catch (err) {
+    setProg(`Error: ${err.message}`);
+    toast(err.message, 5500);
+  } finally {
+    clipBusy = false;
+    $('clipStartBtn').disabled = false;
+  }
 };
 
 if (token) {
