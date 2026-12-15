@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TeleCloud Drive v1.5.7</title>
+  <title>TeleCloud Drive v1.5.8</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -309,22 +309,27 @@
                 </div>
 
                 <details style="margin-top:10px">
-                  <summary style="cursor:pointer;color:var(--accent);font-size:14px">📧 Configure Email OTP (Optional SMTPS)</summary>
+                  <summary style="cursor:pointer;color:var(--accent);font-size:14px">📧 Simple Email Recovery (OTP)</summary>
                   <div style="margin-top:10px">
                     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
-                      <button type="button" id="presetGmailBtn" style="padding:5px 10px;font-size:12px">Gmail (465 SSL)</button>
-                      <button type="button" id="presetOutlookBtn" style="padding:5px 10px;font-size:12px">Outlook (587)</button>
-                      <button type="button" id="presetYahooBtn" style="padding:5px 10px;font-size:12px">Yahoo (465 SSL)</button>
+                      <button type="button" id="presetGmailBtn" style="padding:5px 10px;font-size:12px">Gmail</button>
+                      <button type="button" id="presetOutlookBtn" style="padding:5px 10px;font-size:12px">Outlook</button>
+                      <button type="button" id="presetYahooBtn" style="padding:5px 10px;font-size:12px">Yahoo</button>
                     </div>
-                    <p style="font-size:12px;color:var(--muted);margin:0 0 10px">For Gmail: use a <strong>16-character Google App Password</strong> (Google Account → Security → App passwords), not your regular Gmail password.</p>
-                    <div class="field"><label>SMTP Host</label><input id="smtpHost" value="smtp.gmail.com" placeholder="smtp.gmail.com"></div>
-                    <div class="field"><label>SMTP Port (465 SSL or 587 STARTTLS)</label><input id="smtpPort" value="465"></div>
-                    <div class="field"><label>SMTP Username / Email</label><input id="smtpUser" placeholder="you@gmail.com"></div>
-                    <div class="field"><label>SMTP App Password</label><input id="smtpPass" type="password"></div>
-                    <div class="field"><label>Send Recovery OTP To Email</label><input id="smtpTo" placeholder="recovery@example.com"></div>
+                    <p style="font-size:12px;color:var(--muted);margin:0 0 10px">Pick your provider, enter your email + App Password (for Gmail: Google Account → Security → App passwords).</p>
+                    <div class="field"><label>Your Email Address</label><input id="smtpUser" placeholder="you@gmail.com"></div>
+                    <div class="field"><label>App Password</label><input id="smtpPass" type="password"></div>
+                    <details style="margin:6px 0 10px">
+                      <summary style="cursor:pointer;color:var(--muted);font-size:12px">Advanced SMTP Options (Host / Port / Different Recipient)</summary>
+                      <div style="margin-top:8px">
+                        <div class="field"><label>SMTP Host</label><input id="smtpHost" value="smtp.gmail.com" placeholder="smtp.gmail.com"></div>
+                        <div class="field"><label>SMTP Port (465 SSL or 587 STARTTLS)</label><input id="smtpPort" value="465"></div>
+                        <div class="field"><label>Different Recovery Email (optional)</label><input id="smtpTo" placeholder="Defaults to your email above"></div>
+                      </div>
+                    </details>
                     <div style="display:flex;gap:8px;flex-wrap:wrap">
-                      <button id="saveEmailOtpBtn" class="primary">Save Email OTP</button>
-                      <button id="testEmailOtpBtn" class="hidden">Send Test Email OTP</button>
+                      <button id="saveEmailOtpBtn" class="primary">Save Email Recovery</button>
+                      <button id="testEmailOtpBtn" class="hidden">Send Test OTP</button>
                       <button id="disableEmailOtpBtn" class="danger hidden">Disable Email OTP</button>
                     </div>
                   </div>
@@ -423,7 +428,7 @@
             </div>
           </div>
           <div class="panel-card">
-            <h2>Download &amp; Share Native Apps (v1.5.7)</h2>
+            <h2>Download &amp; Share Native Apps (v1.5.8)</h2>
             <p>Install on Android Phone, Smart Android TV (Mi Box), or Windows 11 Laptop (Icedrive-style T:\ Virtual Drive). Copy the links below to share with family or transfer to your PC.</p>
             <div style="display:flex;flex-direction:column;gap:10px">
               <div style="display:flex;gap:8px">

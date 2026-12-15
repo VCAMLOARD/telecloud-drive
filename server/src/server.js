@@ -153,7 +153,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.7',
+      version: '1.5.8',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -1182,7 +1182,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.7 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.8 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 
   if (DIRECT_HTTPS_DOMAIN) {

@@ -1573,7 +1573,7 @@ $('saveEmailOtpBtn').onclick = async () => {
         smtpPort: Number($('smtpPort').value || 465),
         smtpUser: $('smtpUser').value.trim(),
         smtpPass: $('smtpPass').value,
-        to: $('smtpTo').value.trim(),
+        to: $('smtpTo').value.trim() || $('smtpUser').value.trim(),
       },
     });
     toast('Email OTP recovery configured!');

@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.7)
+# TeleCloud Drive (v1.5.8)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,12 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.7
+## What's New in v1.5.8
+- **Clean Split Drive Search & Header Bar (`DriveScreens.kt`)**: Moves Drive action icons (`Sort`, `Faces`, `Transfers`, `Grid/List`, `Lock`) into a dedicated header row above the search bar with single-line ellipsized placeholder text and a quick-clear `✕` button, preventing the search field from squeezing and expanding vertically over the screen.
+- **Tab-Safe Background Coroutines (`DriveScreens.kt`, `VaultAnd2faTab.kt`, `MainActivity.kt`)**: User actions across Drive, Auto-Sync (e.g. `Free Up Phone Space`), Vault & 2FA, and Settings run on an app-lifetime coroutine scope and ignore Compose `CancellationException` on tab switches — eliminating `"The coroutine scope left the composition"` popups.
+- **Simple Email Recovery Form (`VaultAnd2faTab.kt`, `index.html`)**: Replaces the 5 exposed SMTP fields with a streamlined **Provider (`Gmail / Outlook / Yahoo / Custom`) + Email + App Password** form, tucking Host/Port/Different Recipient under collapsible Advanced SMTP Options.
+
+## Highlights from v1.5.7
 - **Reliable IPv4 Gemini AI & Automatic Face Scan on New Uploads (`people-ai.js`, `server.js`)**: Uses IPv4 (`family: 4`) HTTPS with `45s` timeout + automatic `gemini-3.5-flash-lite` fallback on `503` spikes so face scanning never stalls on unrouted VM IPv6; automatically queues newly uploaded thumbnails for face detection in the background.
 - **Visible `👤 Faces` Top-Bar & Drive Filter + Live Scan Progress (`DriveScreens.kt`)**: Adds a permanent face-filter icon in the Drive top bar, an explicit `"Sort by Face (Gemini AI Scan)"` chip even before the first scan, live scan counters inside the People dialog, and ignores Android `.trashed-*` gallery trash during sync & scan.
 

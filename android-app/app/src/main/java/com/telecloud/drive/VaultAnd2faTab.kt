@@ -57,6 +57,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -79,7 +80,8 @@ fun VaultAnd2faTab(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val scope = rememberCoroutineScope()
+    val uiScope = rememberCoroutineScope()
+    val scope = appAsyncScope
 
     var status by remember { mutableStateOf<ServerStatus?>(null) }
     var vaultPass by remember { mutableStateOf("") }
@@ -103,11 +105,12 @@ fun VaultAnd2faTab(
     var smtpUser by remember { mutableStateOf("") }
     var smtpPass by remember { mutableStateOf("") }
     var smtpTo by remember { mutableStateOf("") }
+    var showAdvancedSmtp by remember { mutableStateOf(false) }
 
     var showResetVaultDialog by remember { mutableStateOf(false) }
 
     fun loadStatus() {
-        scope.launch {
+        uiScope.launch {
             try {
                 val st = withContext(Dispatchers.IO) { api.getStatus() }
                 status = st
@@ -115,6 +118,7 @@ fun VaultAnd2faTab(
                     tgTargetInput = st.telegramTarget
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 onNotify(e.message ?: "Failed to load Vault status")
             }
         }
@@ -489,60 +493,72 @@ fun VaultAnd2faTab(
             }
         }
 
-        // Card 4: Email OTP (SMTPS / STARTTLS)
+        // Card 4: Simple Email Recovery (OTP)
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Email, contentDescription = null, tint = Color(0xFF38BDF8))
                     Spacer(Modifier.width(8.dp))
-                    Text("Email OTP (SMTPS / STARTTLS)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Simple Email Recovery (OTP)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
                 val st = status
                 val unlocked = st?.vaultUnlocked == true
+                val isPresetProvider = smtpHost in listOf("smtp.gmail.com", "smtp-mail.outlook.com", "smtp.mail.yahoo.com")
                 Text(
                     if (st?.emailOtpEnabled == true) "Status: ACTIVE (${st.emailMasked})"
-                    else "1-tap Gmail/Outlook preset below. For Gmail use a 16-char Google App Password (Account → Security → App passwords).",
+                    else "Pick your provider, enter your Email and App Password (for Gmail: Google Account → Security → App passwords).",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (st?.emailOtpEnabled == true) Color(0xFF4ADE80) else Color(0xFF94A3B8)
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    FilterChip(selected = smtpHost == "smtp.gmail.com", onClick = {
-                        smtpHost = "smtp.gmail.com"; smtpPort = "465"
+                    FilterChip(selected = smtpHost == "smtp.gmail.com" && !showAdvancedSmtp, onClick = {
+                        smtpHost = "smtp.gmail.com"; smtpPort = "465"; showAdvancedSmtp = false
                         if (smtpTo.isBlank() && smtpUser.isNotBlank()) smtpTo = smtpUser.trim()
-                        onNotify("Gmail SSL preset applied")
-                    }, label = { Text("Gmail (465)") })
-                    FilterChip(selected = smtpHost == "smtp-mail.outlook.com", onClick = {
-                        smtpHost = "smtp-mail.outlook.com"; smtpPort = "587"
+                    }, label = { Text("Gmail") })
+                    FilterChip(selected = smtpHost == "smtp-mail.outlook.com" && !showAdvancedSmtp, onClick = {
+                        smtpHost = "smtp-mail.outlook.com"; smtpPort = "587"; showAdvancedSmtp = false
                         if (smtpTo.isBlank() && smtpUser.isNotBlank()) smtpTo = smtpUser.trim()
-                        onNotify("Outlook STARTTLS preset applied")
-                    }, label = { Text("Outlook (587)") })
-                    FilterChip(selected = smtpHost == "smtp.mail.yahoo.com", onClick = {
-                        smtpHost = "smtp.mail.yahoo.com"; smtpPort = "465"
+                    }, label = { Text("Outlook") })
+                    FilterChip(selected = smtpHost == "smtp.mail.yahoo.com" && !showAdvancedSmtp, onClick = {
+                        smtpHost = "smtp.mail.yahoo.com"; smtpPort = "465"; showAdvancedSmtp = false
                         if (smtpTo.isBlank() && smtpUser.isNotBlank()) smtpTo = smtpUser.trim()
-                        onNotify("Yahoo SSL preset applied")
-                    }, label = { Text("Yahoo (465)") })
+                    }, label = { Text("Yahoo") })
+                    FilterChip(selected = showAdvancedSmtp || !isPresetProvider, onClick = {
+                        showAdvancedSmtp = !showAdvancedSmtp
+                    }, label = { Text("Custom") })
                 }
-                OutlinedTextField(value = smtpHost, onValueChange = { smtpHost = it }, label = { Text("SMTP Host (e.g. smtp.gmail.com)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = smtpPort, onValueChange = { smtpPort = it }, label = { Text("SMTP Port (465 SSL or 587 STARTTLS)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = smtpUser, onValueChange = {
                     val prev = smtpUser
                     smtpUser = it
                     if (smtpTo.isBlank() || smtpTo == prev) smtpTo = it
-                }, label = { Text("SMTP Username / Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = smtpPass, onValueChange = { smtpPass = it }, label = { Text("SMTP App Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = smtpTo, onValueChange = { smtpTo = it }, label = { Text("Send Recovery OTP To Email") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                }, label = { Text("Your Email Address (e.g. you@gmail.com)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = smtpPass, onValueChange = { smtpPass = it }, label = { Text("App Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
+                TextButton(onClick = { showAdvancedSmtp = !showAdvancedSmtp }) {
+                    Text(if (showAdvancedSmtp) "Hide Advanced SMTP Options ▲" else "Advanced SMTP Options (Host / Port / Different Email) ▼")
+                }
+                if (showAdvancedSmtp || !isPresetProvider) {
+                    OutlinedTextField(value = smtpHost, onValueChange = { smtpHost = it }, label = { Text("SMTP Host (e.g. smtp.gmail.com)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = smtpPort, onValueChange = { smtpPort = it }, label = { Text("SMTP Port (465 SSL or 587 STARTTLS)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = smtpTo, onValueChange = { smtpTo = it }, label = { Text("Different Recovery Email (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                     Button(enabled = unlocked, onClick = {
+                        val user = smtpUser.trim()
+                        val resolvedTo = smtpTo.trim().ifBlank { user }
+                        if (user.isBlank() || smtpPass.isBlank()) {
+                            onNotify("Enter your Email Address and App Password")
+                            return@Button
+                        }
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) {
-                                    api.setVaultEmailOtp(true, smtpHost, smtpPort.toIntOrNull() ?: 465, smtpUser, smtpPass, smtpTo)
+                                    api.setVaultEmailOtp(true, smtpHost.trim(), smtpPort.toIntOrNull() ?: 465, user, smtpPass, resolvedTo)
                                 }
-                                onNotify("Email OTP configured!")
+                                onNotify("Email recovery configured ($resolvedTo)!")
                                 loadStatus()
                             } catch (e: Exception) { onNotify(e.message ?: "Failed") }
                         }
-                    }) { Text("Save Email OTP") }
+                    }) { Text("Save Email Recovery") }
                     if (st?.emailOtpEnabled == true) {
                         OutlinedButton(onClick = {
                             scope.launch {
@@ -551,12 +567,14 @@ fun VaultAnd2faTab(
                                     onNotify("Test OTP emailed to $dest")
                                 } catch (e: Exception) { onNotify(e.message ?: "Email send failed") }
                             }
-                        }) { Text("Send Test Email OTP") }
+                        }) { Text("Send Test OTP") }
                         OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)), onClick = {
                             scope.launch {
-                                withContext(Dispatchers.IO) { api.disableVaultRecoveryMethod("email") }
-                                onNotify("Email OTP disabled")
-                                loadStatus()
+                                try {
+                                    withContext(Dispatchers.IO) { api.disableVaultRecoveryMethod("email") }
+                                    onNotify("Email OTP disabled")
+                                    loadStatus()
+                                } catch (e: Exception) { onNotify(e.message ?: "Disable failed") }
                             }
                         }) { Text("Disable") }
                     }

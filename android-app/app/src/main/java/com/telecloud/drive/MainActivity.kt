@@ -96,6 +96,7 @@ class MainActivity : FragmentActivity() {
                     val scope = rememberCoroutineScope()
 
                     fun notify(msg: String) {
+                        if (msg.contains("left the composition", ignoreCase = true)) return
                         Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                     }
 
@@ -373,6 +374,7 @@ private fun LoginScreen(
                                 }
                                 onSuccess()
                             } catch (e: Exception) {
+                                if (e is kotlinx.coroutines.CancellationException) throw e
                                 err = e.message ?: "Login failed"
                             } finally {
                                 busy = false

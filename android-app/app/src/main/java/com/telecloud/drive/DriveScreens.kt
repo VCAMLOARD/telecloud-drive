@@ -42,6 +42,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -121,10 +122,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal val appAsyncScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -570,7 +576,8 @@ fun DriveExplorerTab(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val scope = rememberCoroutineScope()
+    val uiScope = rememberCoroutineScope()
+    val scope = appAsyncScope
     val snap by TransferManager.state.collectAsState()
 
     var currentPath by remember { mutableStateOf("/") }
@@ -640,6 +647,7 @@ fun DriveExplorerTab(
                 currentPath = path
                 selectedPaths = emptySet()
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 if (e.message?.contains("401") == true) onUnauthorized()
                 onNotify(e.message ?: "Failed to load folder")
             } finally {
@@ -661,6 +669,7 @@ fun DriveExplorerTab(
                 peopleList = ppl
                 entries = files
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 onNotify(e.message ?: "Failed to filter by person")
             } finally {
                 loading = false
@@ -741,63 +750,91 @@ fun DriveExplorerTab(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "TeleCloud Drive",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF38BDF8),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    IconButton(onClick = { showSortMenu = true }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Sort, contentDescription = "Sort")
+                    }
+                    DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                        listOf(
+                            "name_asc" to "Name (A → Z)",
+                            "name_desc" to "Name (Z → A)",
+                            "date_desc" to "Date (Newest)",
+                            "date_asc" to "Date (Oldest)",
+                            "type_asc" to "File Type",
+                            "size_desc" to "Size (Largest)"
+                        ).forEach { (key, label) ->
+                            DropdownMenuItem(
+                                text = { Text((if (sortMode == key) "✓ " else "") + label) },
+                                onClick = { sortMode = key; prefs.sortMode = key; showSortMenu = false }
+                            )
+                        }
+                    }
+                }
+                IconButton(onClick = { showPeopleManager = true; reloadPeople() }, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        Icons.Default.Face,
+                        contentDescription = "Sort by Face / People",
+                        tint = if (activePersonId != null) Color(0xFF38BDF8) else Color(0xFFE2E8F0)
+                    )
+                }
+                IconButton(onClick = { showTopTransferActivity = true }, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        Icons.Default.SwapVert,
+                        contentDescription = "Uploads & Queue",
+                        tint = if (snap.active || snap.queuedCount > 0) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+                    )
+                }
+                IconButton(onClick = { gridView = !gridView; prefs.gridView = gridView }, modifier = Modifier.size(38.dp)) {
+                    Icon(if (gridView) Icons.Default.ViewAgenda else Icons.Default.GridView, contentDescription = "Toggle View")
+                }
+                if (prefs.hasPin()) {
+                    IconButton(onClick = onLockNow, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Lock, contentDescription = "Lock App", tint = Color(0xFFFBBF24))
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search files, doc words, or people...") },
+                placeholder = { Text("Search files, words, or people", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                trailingIcon = if (searchQuery.isNotBlank()) {
+                    {
+                        IconButton(onClick = { searchQuery = ""; reload(currentPath) }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear search")
+                        }
+                    }
+                } else null,
                 singleLine = true,
+                maxLines = 1,
                 modifier = Modifier.weight(1f)
             )
             FilterChip(
                 selected = aiSearchEnabled,
                 onClick = { aiSearchEnabled = !aiSearchEnabled },
-                label = { Text("✨ AI") }
+                label = { Text("✨ AI", maxLines = 1) }
             )
-            Button(onClick = { reload(currentPath) }) { Text("Go") }
-            Box {
-                IconButton(onClick = { showSortMenu = true }) {
-                    Icon(Icons.Default.Sort, contentDescription = "Sort")
-                }
-                DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
-                    listOf(
-                        "name_asc" to "Name (A → Z)",
-                        "name_desc" to "Name (Z → A)",
-                        "date_desc" to "Date (Newest)",
-                        "date_asc" to "Date (Oldest)",
-                        "type_asc" to "File Type",
-                        "size_desc" to "Size (Largest)"
-                    ).forEach { (key, label) ->
-                        DropdownMenuItem(
-                            text = { Text((if (sortMode == key) "✓ " else "") + label) },
-                            onClick = { sortMode = key; prefs.sortMode = key; showSortMenu = false }
-                        )
-                    }
-                }
-            }
-            IconButton(onClick = { showPeopleManager = true; reloadPeople() }) {
-                Icon(
-                    Icons.Default.Face,
-                    contentDescription = "Sort by Face / People",
-                    tint = if (activePersonId != null) Color(0xFF38BDF8) else Color(0xFFE2E8F0)
-                )
-            }
-            IconButton(onClick = { showTopTransferActivity = true }) {
-                Icon(
-                    Icons.Default.SwapVert,
-                    contentDescription = "Uploads & Queue",
-                    tint = if (snap.active || snap.queuedCount > 0) Color(0xFF38BDF8) else Color(0xFF94A3B8)
-                )
-            }
-            IconButton(onClick = { gridView = !gridView; prefs.gridView = gridView }) {
-                Icon(if (gridView) Icons.Default.ViewAgenda else Icons.Default.GridView, contentDescription = "Toggle View")
-            }
-            if (prefs.hasPin()) {
-                IconButton(onClick = onLockNow) {
-                    Icon(Icons.Default.Lock, contentDescription = "Lock App", tint = Color(0xFFFBBF24))
-                }
-            }
+            Button(onClick = { reload(currentPath) }) { Text("Go", maxLines = 1) }
         }
 
         Spacer(Modifier.height(6.dp))
@@ -2282,7 +2319,7 @@ fun AutoSyncTab(
     onNotify: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val scope = appAsyncScope
     val db = remember { SyncLedgerDb(context) }
 
     var rules by remember { mutableStateOf(prefs.getSyncRules()) }
@@ -2434,10 +2471,14 @@ fun AutoSyncTab(
                 if (rules.isNotEmpty()) {
                     OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
                         scope.launch {
-                            onNotify("Checking backed-up files...")
-                            val (cnt, bytes) = withContext(Dispatchers.IO) { TransferManager.freeUpSyncedPhoneSpace(context, dryRun = true) }
-                            if (cnt == 0) onNotify("No verified backed-up files eligible to free up")
-                            else freeSpacePreview = cnt to bytes
+                            try {
+                                onNotify("Checking backed-up files...")
+                                val (cnt, bytes) = withContext(Dispatchers.IO) { TransferManager.freeUpSyncedPhoneSpace(context, dryRun = true) }
+                                if (cnt == 0) onNotify("No verified backed-up files eligible to free up")
+                                else freeSpacePreview = cnt to bytes
+                            } catch (e: Exception) {
+                                if (e !is CancellationException) onNotify(e.message ?: "Check failed")
+                            }
                         }
                     }) {
                         Icon(Icons.Default.DeleteSweep, contentDescription = null)
@@ -2490,8 +2531,12 @@ fun AutoSyncTab(
                 Button(colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)), onClick = {
                     freeSpacePreview = null
                     scope.launch {
-                        val (deleted, freed) = withContext(Dispatchers.IO) { TransferManager.freeUpSyncedPhoneSpace(context, dryRun = false) }
-                        onNotify("Freed ${formatBytes(freed)} ($deleted local files removed)")
+                        try {
+                            val (deleted, freed) = withContext(Dispatchers.IO) { TransferManager.freeUpSyncedPhoneSpace(context, dryRun = false) }
+                            onNotify("Freed ${formatBytes(freed)} ($deleted local files removed)")
+                        } catch (e: Exception) {
+                            if (e !is CancellationException) onNotify(e.message ?: "Free up space failed")
+                        }
                     }
                 }) { Text("Free Up Space") }
             },
@@ -2564,7 +2609,8 @@ fun BackupAndSettingsTab(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val scope = rememberCoroutineScope()
+    val uiScope = rememberCoroutineScope()
+    val scope = appAsyncScope
 
     var status by remember { mutableStateOf<ServerStatus?>(null) }
     var exportRoot by remember { mutableStateOf("/") }
@@ -2602,7 +2648,7 @@ fun BackupAndSettingsTab(
     var serverUrlInput by remember { mutableStateOf(prefs.serverUrl) }
 
     fun loadStatus() {
-        scope.launch {
+        uiScope.launch {
             try {
                 val st = withContext(Dispatchers.IO) { api.getStatus() }
                 status = st
@@ -2615,7 +2661,10 @@ fun BackupAndSettingsTab(
                 if (st.role == "admin") {
                     familyUsers = withContext(Dispatchers.IO) { api.listUsers() }
                 }
-            } catch (e: Exception) { onNotify(e.message ?: "Could not load status") }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                onNotify(e.message ?: "Could not load status")
+            }
         }
     }
 
