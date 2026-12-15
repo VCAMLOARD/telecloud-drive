@@ -1459,7 +1459,7 @@ fun DriveExplorerTab(
                 text = {
                     Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            enabled = aiLiveStatus?.scanRunning != true,
+                            enabled = aiLiveStatus?.scanning != true,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
                                 scope.launch {
@@ -1468,7 +1468,7 @@ fun DriveExplorerTab(
                                         aiLiveStatus = st
                                         onNotify(
                                             if (st.scanTotal > 0) "Scanning ${st.scanTotal} photo/video(s) with Gemini..."
-                                            else "All cached media already scanned (${st.scannedFilesCount} checked)"
+                                            else "All cached media already scanned (${st.taggedFilesCount} tagged)"
                                         )
                                     } catch (e: Exception) { onNotify(e.message ?: "Set Gemini API Key in Settings first") }
                                 }
@@ -1477,20 +1477,20 @@ fun DriveExplorerTab(
                             Icon(Icons.Default.AutoAwesome, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                if (aiLiveStatus?.scanRunning == true) "Scanning ${aiLiveStatus?.scanDone ?: 0}/${aiLiveStatus?.scanTotal ?: 0}..."
+                                if (aiLiveStatus?.scanning == true) "Scanning ${aiLiveStatus?.scanDone ?: 0}/${aiLiveStatus?.scanTotal ?: 0}..."
                                 else "Scan Media for Faces with Gemini"
                             )
                         }
                         aiLiveStatus?.let { st ->
                             Text(
                                 when {
-                                    st.scanRunning -> "Scanning (${st.scanDone}/${st.scanTotal}): ${st.scanCurrentPath.substringAfterLast('/')}"
+                                    st.scanning -> "Scanning (${st.scanDone}/${st.scanTotal}): ${st.scanCurrent.substringAfterLast('/')}"
                                     !st.hasKey -> "Gemini API key not configured on server yet (Settings → Gemini AI)."
                                     !st.enabled -> "Gemini AI access is turned OFF (Settings → Gemini AI)."
-                                    else -> "Model: ${st.model} • ${st.scannedFilesCount} scanned • ${st.personCount} person(s)"
+                                    else -> "Model: ${st.model} • ${st.taggedFilesCount} media tagged • ${st.personCount} person(s)"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (st.scanRunning) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+                                color = if (st.scanning) Color(0xFF38BDF8) else Color(0xFF94A3B8)
                             )
                             if (st.scanLastError.isNotBlank()) {
                                 Text("Note: ${st.scanLastError}", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFCA5A5))
