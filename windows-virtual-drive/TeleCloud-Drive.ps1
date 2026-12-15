@@ -11,8 +11,62 @@ $RcloneExe = Join-Path $BinDir "rclone.exe"
 $RcloneConf = Join-Path $AppDir "rclone.conf"
 $SettingsPath = Join-Path $AppDir "settings.json"
 $StartupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "TeleCloudDrive.lnk"
+$RcloneRcUrl = "http://127.0.0.1:5572"
+$SrcIco = Join-Path $PSScriptRoot "telecloud.ico"
+$AppIco = Join-Path $AppDir "telecloud.ico"
 
 New-Item -ItemType Directory -Force -Path $AppDir, $BinDir, $CacheDir | Out-Null
+if (Test-Path $SrcIco) {
+    Copy-Item -Path $SrcIco -Destination $AppIco -Force -ErrorAction SilentlyContinue
+}
+
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class TeleCloudShell {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern void SHChangeNotify(int wEventId, int uFlags, IntPtr dwItem1, IntPtr dwItem2);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern void SHChangeNotify(int wEventId, int uFlags, string dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue
+} catch {}
+
+function Refresh-ShellDrive([string]$drive, [bool]$added) {
+    try {
+        $root = ($drive.TrimEnd('\') + "\")
+        if ($added) {
+            [TeleCloudShell]::SHChangeNotify(0x00000100, 0x0005, $root, [IntPtr]::Zero) # SHCNE_DRIVEADD
+        } else {
+            [TeleCloudShell]::SHChangeNotify(0x00000080, 0x0005, $root, [IntPtr]::Zero) # SHCNE_DRIVEREMOVED
+        }
+        [TeleCloudShell]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero) # SHCNE_ASSOCCHANGED
+    } catch {}
+}
+
+function Set-DriveIcon([string]$drive, [string]$label) {
+    $letter = $drive.TrimEnd(':', '\').ToUpper()
+    $baseKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+    try {
+        New-Item -Path "$baseKey\DefaultLabel" -Force | Out-Null
+        Set-ItemProperty -Path "$baseKey\DefaultLabel" -Name "(Default)" -Value $label
+        if (Test-Path $AppIco) {
+            New-Item -Path "$baseKey\DefaultIcon" -Force | Out-Null
+            Set-ItemProperty -Path "$baseKey\DefaultIcon" -Name "(Default)" -Value "$AppIco,0"
+        }
+    } catch {}
+    Refresh-ShellDrive $drive $true
+}
+
+function Remove-DriveIcon([string]$drive) {
+    $letter = $drive.TrimEnd(':', '\').ToUpper()
+    $baseKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\DriveIcons\$letter"
+    try {
+        if (Test-Path $baseKey) { Remove-Item -Path $baseKey -Recurse -Force -ErrorAction SilentlyContinue }
+    } catch {}
+    Refresh-ShellDrive $drive $false
+}
 
 $script:MountProc = $null
 $script:AllowClose = $false
@@ -151,6 +205,22 @@ function Mount-Drive {
         return
     }
 
+    try {
+        $health = Invoke-RestMethod -Uri "$url/api/health" -Method Get -TimeoutSec 8
+        if ($url -match '\.ts\.net$' -and $health.directHttps -and $health.directHttps.trusted -and $health.directHttps.url) {
+            $dhUrl = $health.directHttps.url.TrimEnd('/')
+            $ans = [System.Windows.Forms.MessageBox]::Show(
+                "A much faster Direct HTTPS address is active on your server:`r`n$dhUrl`r`n`r`nSwitch from slow .ts.net to Direct HTTPS automatically?",
+                "TeleCloud Drive", "YesNo", "Question"
+            )
+            if ($ans -eq "Yes") {
+                $url = $dhUrl
+                $txtUrl.Text = $url
+                Update-Log "Switched Server URL to fast Direct HTTPS: $url"
+            }
+        }
+    } catch {}
+
     Save-Settings $url $user $pass $drive $cache $chkAuto.Checked
     Write-RcloneConfig $url $user $pass
 
@@ -174,10 +244,16 @@ function Mount-Drive {
         Update-Log "Status check note: $($_.Exception.Message)"
     }
 
+    # Clean any stale mapped drive from older versions so drive mounts cleanly as a fixed volume
+    try { cmd /c "net use $drive /delete /y >nul 2>&1" } catch {}
+
     $args = @(
         "mount", "telecloud:", $drive,
         "--config", "`"$RcloneConf`"",
         "--volname", "`"TeleCloud Drive`"",
+        "--rc",
+        "--rc-addr", "127.0.0.1:5572",
+        "--rc-no-auth",
         "--vfs-cache-mode", "full",
         "--vfs-cache-max-size", $cache,
         "--vfs-cache-max-age", "24h",
@@ -188,10 +264,9 @@ function Mount-Drive {
         "--timeout", "60s",
         "--low-level-retries", "3",
         "--dir-cache-time", "15s",
-        "--cache-dir", "`"$CacheDir`"",
-        "--network-mode"
+        "--cache-dir", "`"$CacheDir`""
     )
-    Update-Log "Mounting TeleCloud Drive on $drive (Smart Cache $cache)..."
+    Update-Log "Mounting TeleCloud Drive on $drive (Local Drive Mode, Cache $cache)..."
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $RcloneExe
     $psi.Arguments = ($args -join " ")
@@ -199,27 +274,37 @@ function Mount-Drive {
     $psi.UseShellExecute = $false
     $script:MountProc = [System.Diagnostics.Process]::Start($psi)
 
-    Start-Sleep -Milliseconds 1500
+    Start-Sleep -Milliseconds 1800
     if ($script:MountProc.HasExited) {
         Update-Log "Mount exited unexpectedly (code $($script:MountProc.ExitCode)). Check URL/credentials."
         $lblStatus.Text = "Status: Mount failed"
         $lblStatus.ForeColor = [System.Drawing.Color]::Salmon
     } else {
-        Update-Log "Mounted successfully at $drive\"
+        $script:MountedDrive = $drive
+        Set-DriveIcon $drive "TeleCloud Drive"
+        Update-Log "Mounted cleanly at $drive\ (Fixed Local Drive with custom icon)"
         $lblStatus.Text = "Status: Mounted on $drive"
         $lblStatus.ForeColor = [System.Drawing.Color]::LightGreen
     }
 }
 
 function Unmount-Drive {
+    $drv = if ($script:MountedDrive) { $script:MountedDrive } else { $cmbDrive.SelectedItem.ToString() }
+    $gracefulOk = $false
+    try {
+        Invoke-RestMethod -Uri "$RcloneRcUrl/core/quit" -Method Post -TimeoutSec 3 | Out-Null
+        $gracefulOk = $true
+    } catch {}
     if ($script:MountProc -and -not $script:MountProc.HasExited) {
-        try {
-            $script:MountProc.Kill()
-            $script:MountProc.WaitForExit(3000) | Out-Null
-            Update-Log "Drive unmounted."
-        } catch {}
+        if (-not $script:MountProc.WaitForExit(3500)) {
+            try { $script:MountProc.Kill(); $script:MountProc.WaitForExit(2000) | Out-Null } catch {}
+        }
     }
+    try { cmd /c "net use $drv /delete /y >nul 2>&1" } catch {}
+    Remove-DriveIcon $drv
     $script:MountProc = $null
+    $script:MountedDrive = $null
+    Update-Log $(if ($gracefulOk) { "Drive $drv unmounted cleanly." } else { "Drive $drv disconnected." })
     $lblStatus.Text = "Status: Disconnected"
     $lblStatus.ForeColor = [System.Drawing.Color]::LightGray
     if ($chkAutoPurge.Checked -and (Test-Path $CacheDir)) {
@@ -368,24 +453,132 @@ function Unlock-ServerVault {
         [System.Windows.Forms.MessageBox]::Show("Enter Server URL, Username, and Password first.", "TeleCloud Drive") | Out-Null
         return
     }
-    $vaultPass = [Microsoft.VisualBasic.Interaction]::InputBox("Enter your Encryption Vault Passphrase (unlocks encrypted photos & files on this server):", "Unlock Encryption Vault", "")
-    if ([string]::IsNullOrWhiteSpace($vaultPass)) { return }
-    try {
-        $pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:${pass}"))
-        $body = @{ passphrase = $vaultPass } | ConvertTo-Json
-        $res = Invoke-RestMethod -Uri "$url/api/vault/unlock" -Method Post -Headers @{ Authorization = "Basic $pair" } -ContentType "application/json" -Body $body
-        if ($res.requires2fa) {
-            [System.Windows.Forms.MessageBox]::Show("2FA is enabled on your Vault. Please complete Vault unlock from the Android app or Web Console.", "TeleCloud Drive", "OK", "Information") | Out-Null
+    $pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:${pass}"))
+    $hdrs = @{ Authorization = "Basic $pair" }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Unlock Encryption Vault (Supports 2FA)"
+    $dlg.Size = New-Object System.Drawing.Size(430, 310)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+    $dlg.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+
+    $lPw = New-Object System.Windows.Forms.Label
+    $lPw.Text = "Vault Passphrase:"; $lPw.Location = New-Object System.Drawing.Point(18, 16); $lPw.AutoSize = $true
+    $dlg.Controls.Add($lPw)
+
+    $tPw = New-Object System.Windows.Forms.TextBox
+    $tPw.Location = New-Object System.Drawing.Point(18, 38); $tPw.Size = New-Object System.Drawing.Size(375, 26)
+    $tPw.UseSystemPasswordChar = $true
+    $tPw.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59); $tPw.ForeColor = [System.Drawing.Color]::White
+    $dlg.Controls.Add($tPw)
+
+    $lM = New-Object System.Windows.Forms.Label
+    $lM.Text = "2FA Method (shown automatically if 2FA is active):"; $lM.Location = New-Object System.Drawing.Point(18, 76); $lM.AutoSize = $true; $lM.Visible = $false
+    $dlg.Controls.Add($lM)
+
+    $cmbM = New-Object System.Windows.Forms.ComboBox
+    $cmbM.Location = New-Object System.Drawing.Point(18, 98); $cmbM.Size = New-Object System.Drawing.Size(245, 26)
+    $cmbM.DropDownStyle = "DropDownList"; $cmbM.Visible = $false
+    $cmbM.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59); $cmbM.ForeColor = [System.Drawing.Color]::White
+    $dlg.Controls.Add($cmbM)
+
+    $bSend = New-Object System.Windows.Forms.Button
+    $bSend.Text = "Send 6-Digit OTP"; $bSend.Location = New-Object System.Drawing.Point(272, 97); $bSend.Size = New-Object System.Drawing.Size(121, 28)
+    $bSend.FlatStyle = "Flat"; $bSend.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59); $bSend.ForeColor = [System.Drawing.Color]::White
+    $bSend.Visible = $false
+    $dlg.Controls.Add($bSend)
+
+    $lCode = New-Object System.Windows.Forms.Label
+    $lCode.Text = "6-Digit Code (Telegram / Authenticator / Email):"; $lCode.Location = New-Object System.Drawing.Point(18, 136); $lCode.AutoSize = $true; $lCode.Visible = $false
+    $dlg.Controls.Add($lCode)
+
+    $tCode = New-Object System.Windows.Forms.TextBox
+    $tCode.Location = New-Object System.Drawing.Point(18, 158); $tCode.Size = New-Object System.Drawing.Size(375, 26)
+    $tCode.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59); $tCode.ForeColor = [System.Drawing.Color]::White; $tCode.Visible = $false
+    $dlg.Controls.Add($tCode)
+
+    $lInfo = New-Object System.Windows.Forms.Label
+    $lInfo.Text = "Encrypted files stay readable in Explorer while unlocked."; $lInfo.Location = New-Object System.Drawing.Point(18, 194); $lInfo.Size = New-Object System.Drawing.Size(375, 32)
+    $lInfo.ForeColor = [System.Drawing.Color]::LightSkyBlue
+    $dlg.Controls.Add($lInfo)
+
+    $bGo = New-Object System.Windows.Forms.Button
+    $bGo.Text = "Unlock Vault"; $bGo.Location = New-Object System.Drawing.Point(18, 232); $bGo.Size = New-Object System.Drawing.Size(185, 32)
+    $bGo.FlatStyle = "Flat"; $bGo.BackColor = [System.Drawing.Color]::FromArgb(2, 132, 199); $bGo.ForeColor = [System.Drawing.Color]::White
+    $dlg.Controls.Add($bGo)
+
+    $bCancel = New-Object System.Windows.Forms.Button
+    $bCancel.Text = "Cancel"; $bCancel.Location = New-Object System.Drawing.Point(215, 232); $bCancel.Size = New-Object System.Drawing.Size(178, 32)
+    $bCancel.FlatStyle = "Flat"; $bCancel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59); $bCancel.ForeColor = [System.Drawing.Color]::White
+    $bCancel.Add_Click({ $dlg.Close() })
+    $dlg.Controls.Add($bCancel)
+
+    $sendOtp = {
+        $sel = if ($cmbM.SelectedItem) { $cmbM.SelectedItem.ToString() } else { "telegram" }
+        if ($sel -eq "totp") {
+            $lInfo.Text = "Enter the 6-digit code from your Authenticator app."
             return
         }
-        $lblVault.Text = "Vault: Unlocked"
-        $lblVault.ForeColor = [System.Drawing.Color]::LightGreen
-        Update-Log "Encryption Vault unlocked! Encrypted files in $($cmbDrive.SelectedItem)\ are now readable."
-        [System.Windows.Forms.MessageBox]::Show("Encryption Vault unlocked!", "TeleCloud Drive", "OK", "Information") | Out-Null
-    } catch {
-        Update-Log "Vault unlock failed: $($_.Exception.Message)"
-        [System.Windows.Forms.MessageBox]::Show("Vault unlock failed: $($_.Exception.Message)", "TeleCloud Drive", "OK", "Error") | Out-Null
+        try {
+            $lInfo.Text = "Sending 6-digit OTP via $sel..."
+            $oRes = Invoke-RestMethod -Uri "$url/api/vault/recovery/send-otp" -Method Post -Headers $hdrs -ContentType "application/json" -Body (@{ method = $sel; purpose = "unlock" } | ConvertTo-Json)
+            $lInfo.Text = "6-digit OTP sent to $($oRes.sentTo). Enter it above and click Unlock Vault."
+            Update-Log "Vault 2FA OTP sent via $sel to $($oRes.sentTo)"
+        } catch {
+            $lInfo.Text = "OTP send failed: $($_.Exception.Message)"
+        }
     }
+    $bSend.Add_Click($sendOtp)
+
+    $bGo.Add_Click({
+        $vp = $tPw.Text
+        if ([string]::IsNullOrWhiteSpace($vp)) { $lInfo.Text = "Enter Vault Passphrase first."; return }
+        $payload = @{ password = $vp }
+        if ($tCode.Visible) {
+            $cVal = $tCode.Text.Trim()
+            if ([string]::IsNullOrWhiteSpace($cVal)) { $lInfo.Text = "Enter the 6-digit 2FA code."; return }
+            $payload["twoFactorMethod"] = $cmbM.SelectedItem.ToString()
+            $payload["twoFactorCode"] = $cVal
+        }
+        try {
+            $res = Invoke-RestMethod -Uri "$url/api/vault/unlock" -Method Post -Headers $hdrs -ContentType "application/json" -Body ($payload | ConvertTo-Json)
+            if ($res.need2fa) {
+                $cmbM.Items.Clear()
+                foreach ($m in $res.methods) { [void]$cmbM.Items.Add($m) }
+                if ($cmbM.Items.Count -gt 0) { $cmbM.SelectedIndex = 0 }
+                $lM.Visible = $true; $cmbM.Visible = $true; $bSend.Visible = $true; $lCode.Visible = $true; $tCode.Visible = $true
+                $bGo.Text = "Verify 2FA & Unlock"
+                if ($cmbM.SelectedItem -and $cmbM.SelectedItem.ToString() -ne "totp") {
+                    & $sendOtp
+                } else {
+                    $lInfo.Text = "Enter 6-digit Authenticator code and click Verify 2FA & Unlock."
+                }
+                $tCode.Focus() | Out-Null
+                return
+            }
+            if ($res.unlocked) {
+                $lblVault.Text = "Vault: Unlocked"
+                $lblVault.ForeColor = [System.Drawing.Color]::LightGreen
+                try { Invoke-RestMethod -Uri "$RcloneRcUrl/vfs/forget" -Method Post -TimeoutSec 2 | Out-Null } catch {}
+                Update-Log "Encryption Vault unlocked! Encrypted files in $($cmbDrive.SelectedItem)\ are now readable."
+                $dlg.Close()
+                [System.Windows.Forms.MessageBox]::Show("Encryption Vault unlocked!", "TeleCloud Drive", "OK", "Information") | Out-Null
+            } else {
+                $lInfo.Text = "Could not unlock Vault."
+            }
+        } catch {
+            $lInfo.Text = "Unlock error: $($_.Exception.Message)"
+            Update-Log "Vault unlock failed: $($_.Exception.Message)"
+        }
+    })
+
+    $dlg.AcceptButton = $bGo
+    $dlg.ShowDialog($form) | Out-Null
 }
 
 function Update-StartupShortcut([bool]$enable) {
@@ -414,6 +607,9 @@ $form.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
+if (Test-Path $AppIco) {
+    try { $form.Icon = New-Object System.Drawing.Icon($AppIco) } catch {}
+}
 
 function Add-Label($text, $x, $y) {
     $l = New-Object System.Windows.Forms.Label
@@ -535,7 +731,7 @@ $trayMenu.Items.Add("Unmount Drive", $null, { Unmount-Drive }) | Out-Null
 $trayMenu.Items.Add("Exit TeleCloud", $null, { $script:AllowClose = $true; Unmount-Drive; $tray.Visible = $false; $form.Close() }) | Out-Null
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Icon = [System.Drawing.SystemIcons]::Application
+$tray.Icon = if (Test-Path $AppIco) { try { New-Object System.Drawing.Icon($AppIco) } catch { [System.Drawing.SystemIcons]::Application } } else { [System.Drawing.SystemIcons]::Application }
 $tray.Text = "TeleCloud Virtual Drive"
 $tray.ContextMenuStrip = $trayMenu
 $tray.Visible = $true
