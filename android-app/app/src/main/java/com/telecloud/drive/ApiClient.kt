@@ -78,8 +78,26 @@ class ApiClient(private val prefs: AppPrefs) {
         return execJson(req)
     }
 
+    /**
+     * Credentials must never travel over plain http:// on the internet. http:// is only accepted for
+     * localhost, home-network (10.x / 172.16-31.x / 192.168.x), Tailscale (100.64-127.x) and *.local hosts.
+     */
+    fun requireSafeServerUrl(raw: String): String {
+        val clean = raw.trim().trimEnd('/')
+        val lower = clean.lowercase()
+        if (lower.startsWith("https://")) return clean
+        if (lower.startsWith("http://")) {
+            val host = lower.removePrefix("http://").substringBefore('/').substringBefore(':').removePrefix("[").removeSuffix("]")
+            val privateHost = host == "localhost" || host.endsWith(".local") ||
+                Regex("^(10\\.|127\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.)").containsMatchIn(host)
+            if (privateHost) return clean
+            throw IllegalArgumentException("Use an https:// server address. Plain http:// is only allowed on your home network.")
+        }
+        throw IllegalArgumentException("Server address must start with https://")
+    }
+
     fun testHealthUrl(serverUrl: String): String {
-        val clean = serverUrl.trim().trimEnd('/')
+        val clean = requireSafeServerUrl(serverUrl)
         val req = Request.Builder().url("$clean/api/health").get().build()
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string() ?: "{}"
@@ -90,7 +108,7 @@ class ApiClient(private val prefs: AppPrefs) {
     }
 
     fun login(serverUrl: String, username: String, password: String): String {
-        val cleanUrl = serverUrl.trim().trimEnd('/')
+        val cleanUrl = requireSafeServerUrl(serverUrl)
         val body = JSONObject()
             .put("username", username.trim())
             .put("password", password)

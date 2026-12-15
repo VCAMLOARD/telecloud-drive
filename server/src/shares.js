@@ -48,7 +48,34 @@ class ShareManager {
     this.log = log || (() => {});
     this.file = path.join(dataDir, 'shares.json');
     this.shares = new Map();
+    this._unlockFails = new Map(); // token -> { count, until, at }
     this._load();
+  }
+
+  _unlockWaitSec(token) {
+    const rec = this._unlockFails.get(token);
+    return rec && rec.until > Date.now() ? Math.ceil((rec.until - Date.now()) / 1000) : 0;
+  }
+
+  _unlockFailed(token) {
+    const now = Date.now();
+    let rec = this._unlockFails.get(token);
+    if (!rec || (rec.until && rec.until <= now) || now - rec.at > 15 * 60 * 1000) {
+      rec = { count: 0, until: 0, at: now };
+    }
+    rec.count++;
+    rec.at = now;
+    if (rec.count >= 8) {
+      rec.until = now + 5 * 60 * 1000;
+      rec.count = 0;
+      this.log(`Share unlock locked for 5 min after repeated wrong passwords [${token.slice(0, 6)}...]`);
+    }
+    this._unlockFails.set(token, rec);
+    if (this._unlockFails.size > 500) {
+      for (const [k, v] of this._unlockFails) {
+        if (v.until <= now && now - v.at > 15 * 60 * 1000) this._unlockFails.delete(k);
+      }
+    }
   }
 
   _load() {
@@ -188,15 +215,24 @@ class ShareManager {
     const { share, rootNode } = found;
 
     if (req.method === 'POST' && subRoute === '/unlock') {
+      const waitSec = this._unlockWaitSec(token);
+      if (waitSec > 0) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': String(waitSec) });
+        return res.end(JSON.stringify({ error: `Too many wrong passwords. Try again in ${Math.ceil(waitSec / 60)} min.` }));
+      }
       const body = await readJsonBody(req);
       if (!share.passwordHash || !verifyPassword(body.password || '', share.passwordHash)) {
+        this._unlockFailed(token);
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'Wrong share password' }));
       }
+      this._unlockFails.delete(token);
       const cookieVal = encodeURIComponent(this._signUnlockCookie(token));
+      const isHttps = Boolean(req.socket && req.socket.encrypted) ||
+        String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
-        'Set-Cookie': `tc_share_${token}=${cookieVal}; HttpOnly; SameSite=Lax; Path=/s/${token}; Max-Age=43200`,
+        'Set-Cookie': `tc_share_${token}=${cookieVal}; HttpOnly; SameSite=Lax; Path=/s/${token}; Max-Age=43200${isHttps ? '; Secure' : ''}`,
       });
       return res.end(JSON.stringify({ ok: true }));
     }

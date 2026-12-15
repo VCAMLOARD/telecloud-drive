@@ -409,9 +409,25 @@ class PeopleAiStore {
       if (resp.ok) return { raw: resp.json, model };
       const msg = resp.json?.error?.message || `Gemini API HTTP ${resp.status}`;
       lastErr = Object.assign(new Error(msg), { status: resp.status });
+      const retryMatch = /retry in ([\d.]+)s/i.exec(msg);
+      if (retryMatch) lastErr.retryAfterSec = Math.ceil(Number(retryMatch[1]));
       if (![404, 429, 503, 504].includes(resp.status)) throw lastErr;
     }
     throw lastErr || new Error('Gemini API request failed');
+  }
+
+  async _scanWithBackoff(filePath, attempts = 3) {
+    for (let i = 0; ; i++) {
+      try {
+        return await this.scanFile(filePath);
+      } catch (e) {
+        const isQuota = e && (e.status === 429 || /exceeded your current quota|retry in [\d.]+s/i.test(e.message || ''));
+        if (!isQuota || i >= attempts - 1) throw e;
+        const waitMs = Math.min(Math.max(((e.retryAfterSec || 15) + 1) * 1000, 5000), 70000);
+        this.log(`Gemini free-tier rate limit hit; pausing AI scan ${Math.round(waitMs / 1000)}s then retrying`);
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
   }
 
   enqueueAutoScan(filePath) {
@@ -428,7 +444,7 @@ class PeopleAiStore {
         const target = this._autoQueue.shift();
         if (this.data.media[keyOf(target)]) continue;
         try {
-          await this.scanFile(target);
+          await this._scanWithBackoff(target);
         } catch {}
         await new Promise((r) => setTimeout(r, 700));
       }
@@ -582,13 +598,13 @@ class PeopleAiStore {
       for (const node of candidates) {
         this.scanState.currentPath = node.path;
         try {
-          await this.scanFile(node.path);
+          await this._scanWithBackoff(node.path);
         } catch (e) {
           this.scanState.lastError = `${path.basename(node.path)}: ${e.message}`;
-          this.log('AI scan item skipped:', node.path, e.message);
+          this.log('AI scan item skipped:', node.path, String(e.message || '').split('\n')[0].slice(0, 160));
         }
         this.scanState.done++;
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 1200));
       }
       this.scanState.running = false;
       this.scanState.currentPath = '';

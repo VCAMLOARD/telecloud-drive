@@ -19,6 +19,17 @@ $RcloneLog = Join-Path $AppDir "rclone.log"
 $SettingsPath = Join-Path $AppDir "settings.json"
 $StartupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "TeleCloudDrive.lnk"
 $RcloneRcUrl = "http://127.0.0.1:5572"
+# rclone remote-control port is bound to localhost only and protected by a random per-session login,
+# so a web page open in your browser cannot drive rclone (CSRF) or read your server settings.
+$script:RcUser = "tcrc"
+$script:RcPass = & {
+    $rb = New-Object byte[] 24
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $rng.GetBytes($rb)
+    $rng.Dispose()
+    return ([Convert]::ToBase64String($rb) -replace '[^A-Za-z0-9]', '')
+}
+$script:RcHeaders = @{ Authorization = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($script:RcUser):$($script:RcPass)")) }
 $SrcIco = Join-Path $PSScriptRoot "telecloud.ico"
 $AppIco = Join-Path $AppDir "telecloud.ico"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -215,7 +226,7 @@ function Mount-Drive {
     }
 
     # Ensure no leftover rclone instance holds the drive letter or RC port
-    try { Invoke-RestMethod -Uri "$RcloneRcUrl/core/quit" -Method Post -TimeoutSec 2 | Out-Null; Start-Sleep -Milliseconds 600 } catch {}
+    try { Invoke-RestMethod -Uri "$RcloneRcUrl/core/quit" -Method Post -Headers $script:RcHeaders -TimeoutSec 2 | Out-Null; Start-Sleep -Milliseconds 600 } catch {}
     Get-Process -Name "rclone" -ErrorAction SilentlyContinue | ForEach-Object {
         try {
             if ($_.Path -and $_.Path -eq $RcloneExe) { $_.Kill(); $_.WaitForExit(1500) | Out-Null }
@@ -273,7 +284,8 @@ function Mount-Drive {
         "--volname", "`"TeleCloud Drive`"",
         "--rc",
         "--rc-addr", "127.0.0.1:5572",
-        "--rc-no-auth",
+        "--rc-user", $script:RcUser,
+        "--rc-pass", $script:RcPass,
         "--vfs-cache-mode", "full",
         "--vfs-cache-max-size", $cache,
         "--vfs-cache-max-age", "24h",
@@ -321,7 +333,7 @@ function Unmount-Drive {
     $drv = if ($script:MountedDrive) { $script:MountedDrive } else { $cmbDrive.SelectedItem.ToString() }
     $gracefulOk = $false
     try {
-        Invoke-RestMethod -Uri "$RcloneRcUrl/core/quit" -Method Post -TimeoutSec 3 | Out-Null
+        Invoke-RestMethod -Uri "$RcloneRcUrl/core/quit" -Method Post -Headers $script:RcHeaders -TimeoutSec 3 | Out-Null
         $gracefulOk = $true
     } catch {}
     if ($script:MountProc -and -not $script:MountProc.HasExited) {
@@ -595,7 +607,7 @@ function Unlock-ServerVault {
             if ($res.unlocked) {
                 $lblVault.Text = "Vault: Unlocked"
                 $lblVault.ForeColor = [System.Drawing.Color]::LightGreen
-                try { Invoke-RestMethod -Uri "$RcloneRcUrl/vfs/forget" -Method Post -TimeoutSec 2 | Out-Null } catch {}
+                try { Invoke-RestMethod -Uri "$RcloneRcUrl/vfs/forget" -Method Post -Headers $script:RcHeaders -TimeoutSec 2 | Out-Null } catch {}
                 Update-Log "Encryption Vault unlocked! Encrypted files in $($cmbDrive.SelectedItem)\ are now readable."
                 $dlg.Close()
                 [System.Windows.Forms.MessageBox]::Show("Encryption Vault unlocked!", "TeleCloud Drive", "OK", "Information") | Out-Null

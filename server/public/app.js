@@ -16,6 +16,10 @@ let cachedPeople = [];
 let aiPollTimer = null;
 const selectedPaths = new Set();
 
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 // Resumable priority upload queue state
 const uploadQueue = [];
 let uploadLoopRunning = false;
@@ -995,7 +999,7 @@ async function loadShares() {
     const row = document.createElement('div');
     row.className = 'file-row';
     const main = document.createElement('div');
-    main.innerHTML = `<strong>${s.isDir ? '📁' : '📄'} ${s.label}</strong> <span class="file-meta">(${s.path})</span>
+    main.innerHTML = `<strong>${s.isDir ? '📁' : '📄'} ${escHtml(s.label)}</strong> <span class="file-meta">(${escHtml(s.path)})</span>
       <div class="file-meta">${s.allowDownload ? '✅ View + Download' : '👁️ View Only (Download Blocked)'}
       ${s.hasPassword ? ' • 🔒 Password' : ''}
       ${s.expiresAt ? ' • Expires ' + new Date(s.expiresAt).toLocaleString() : ' • Never expires'}
@@ -1036,7 +1040,7 @@ async function loadUsers() {
     row.className = 'file-row';
     const left = document.createElement('div');
     const modeLabel = u.username === 'admin' ? 'Host Admin' : (u.storageMode === 'shared' ? 'Shared Host Telegram' : 'Own Telegram');
-    left.innerHTML = `<strong>👤 ${u.username}</strong> <span class="pill">${u.role}</span> <span class="pill">${modeLabel}</span>`;
+    left.innerHTML = `<strong>👤 ${escHtml(u.username)}</strong> <span class="pill">${escHtml(u.role)}</span> <span class="pill">${escHtml(modeLabel)}</span>`;
     const meta = document.createElement('div');
     meta.className = 'file-meta';
     meta.textContent = `Telegram: ${u.tgAuthorized ? 'Ready' : 'Not linked'}${u.stats ? ` • ${u.stats.files} files (${fmtBytes(u.stats.bytes)})` : ''}`;
@@ -2005,8 +2009,8 @@ async function loadRenderJobs() {
       row.style.marginBottom = '6px';
       const badgeColor = j.status === 'done' ? '#4ade80' : j.status === 'failed' ? '#fca5a5' : '#38bdf8';
       row.innerHTML = `
-        <div><strong>🎬 ${j.title}</strong> <span class="pill" style="color:${badgeColor}">${j.status.toUpperCase()}</span> <span class="file-meta">(${j.targetWorker} • ${j.musicMode})</span>
-          <div class="file-meta">${j.progressNote || j.error || ''}</div>
+        <div><strong>🎬 ${escHtml(j.title)}</strong> <span class="pill" style="color:${badgeColor}">${escHtml(String(j.status || '').toUpperCase())}</span> <span class="file-meta">(${escHtml(j.targetWorker)} • ${escHtml(j.musicMode)})</span>
+          <div class="file-meta">${escHtml(j.progressNote || j.error || '')}</div>
         </div>
       `;
       const btn = document.createElement('button');

@@ -79,35 +79,85 @@ class AppPrefs(context: Context) {
         return md.digest()
     }
 
+    /** Slow salted hash (PBKDF2-HMAC-SHA1 works on every Android version from API 24). */
+    private fun hashPinSlow(pin: String, saltB64: String): ByteArray {
+        val spec = javax.crypto.spec.PBEKeySpec(pin.toCharArray(), saltB64.toByteArray(Charsets.UTF_8), 100_000, 256)
+        return javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+    }
+
+    val pinLength: Int get() = prefs.getInt("pin_len", 0)
+
     fun hasPin(): Boolean = !(prefs.getString("pin_hash", "") ?: "").isBlank()
 
     fun setPin(pin: String) {
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val saltB64 = Base64.getEncoder().encodeToString(salt)
-        val digestB64 = Base64.getEncoder().encodeToString(hashPin(pin, saltB64))
+        val digestB64 = Base64.getEncoder().encodeToString(hashPinSlow(pin, saltB64))
         prefs.edit()
             .putString("pin_salt", saltB64)
             .putString("pin_hash", digestB64)
+            .putInt("pin_ver", 2)
+            .putInt("pin_len", pin.length)
+            .putInt("pin_fail", 0)
+            .putLong("pin_locked_until", 0L)
             .apply()
     }
 
-    fun verifyPin(pin: String): Boolean {
+    private fun checkPinRaw(pin: String): Boolean {
         val salt = prefs.getString("pin_salt", "") ?: ""
         val stored = prefs.getString("pin_hash", "") ?: ""
         if (salt.isBlank() || stored.isBlank()) return false
         return try {
             val expected = Base64.getDecoder().decode(stored)
-            val got = hashPin(pin, salt)
+            val got = if (prefs.getInt("pin_ver", 1) >= 2) hashPinSlow(pin, salt) else hashPin(pin, salt)
             MessageDigest.isEqual(expected, got)
         } catch (_: Exception) {
             false
         }
     }
 
+    /** Seconds left before another PIN attempt is allowed (0 = not locked). */
+    fun pinLockRemainingSec(): Int {
+        val left = prefs.getLong("pin_locked_until", 0L) - System.currentTimeMillis()
+        return if (left > 0L) ((left + 999L) / 1000L).toInt() else 0
+    }
+
+    /**
+     * Checks the PIN and enforces a growing lockout: every 5th wrong attempt locks the app lock for
+     * 30s, 60s, 120s ... up to 15 min. A correct PIN resets the counter and silently upgrades an
+     * old single-round hash to the slow salted hash.
+     */
+    fun attemptPin(pin: String): Boolean {
+        if (pinLockRemainingSec() > 0) return false
+        if (checkPinRaw(pin)) {
+            if (prefs.getInt("pin_ver", 1) < 2) {
+                setPin(pin)
+            } else {
+                prefs.edit().putInt("pin_fail", 0).putLong("pin_locked_until", 0L).apply()
+            }
+            return true
+        }
+        val fails = prefs.getInt("pin_fail", 0) + 1
+        val ed = prefs.edit().putInt("pin_fail", fails)
+        if (fails % 5 == 0) {
+            val step = minOf(fails / 5, 6)
+            val lockMs = minOf(30_000L * (1L shl (step - 1)), 15 * 60_000L)
+            ed.putLong("pin_locked_until", System.currentTimeMillis() + lockMs)
+        }
+        ed.apply()
+        return false
+    }
+
+    fun verifyPin(pin: String): Boolean = checkPinRaw(pin)
+
     fun clearPin() {
         prefs.edit()
             .remove("pin_salt")
             .remove("pin_hash")
+            .remove("pin_ver")
+            .remove("pin_len")
+            .remove("pin_fail")
+            .remove("pin_locked_until")
             .putBoolean("biometric_enabled", false)
             .apply()
     }

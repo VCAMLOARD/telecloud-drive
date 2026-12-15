@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.8)
+# TeleCloud Drive (v1.5.9)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,15 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.8
+## What's New in v1.5.9 (Code Review & Hardening)
+- **Brute-force protection**: password-protected share links lock for 5 min after 8 wrong passwords, and the Encryption Vault passphrase locks for 10 min after 6 wrong attempts (`shares.js`, `server.js`). Share unlock cookies are now `Secure` over HTTPS.
+- **Web console XSS fix** (`app.js`): file names, share labels, usernames and render-job text are HTML-escaped before being shown, so a maliciously named file can no longer run script in the admin console.
+- **Android app lock** (`PrefsAndDb.kt`, `ScreenLockGate.kt`): PIN is now stored with a slow salted hash (PBKDF2, 100k rounds; old PINs upgrade automatically on next unlock), with a growing lockout after repeated wrong PINs (30 s up to 15 min). `http://` server addresses are only accepted on home / Tailscale networks (`ApiClient.kt`).
+- **Windows client** (`TeleCloud-Drive.ps1`): rclone's local control port now requires a random per-session login (no more `--rc-no-auth`), so web pages in your browser cannot talk to it.
+- **Gemini people scan** (`people-ai.js`): on a free-tier rate limit the scan now waits the time Gemini asks for and retries instead of skipping photos; scan pacing is gentler.
+- **Cleaner logs** (`server.js`): phones dropping off Wi-Fi mid-upload no longer print scary stack traces.
+
+## Highlights from v1.5.8
 - **Clean Split Drive Search & Header Bar (`DriveScreens.kt`)**: Moves Drive action icons (`Sort`, `Faces`, `Transfers`, `Grid/List`, `Lock`) into a dedicated header row above the search bar with single-line ellipsized placeholder text and a quick-clear `✕` button, preventing the search field from squeezing and expanding vertically over the screen.
 - **Tab-Safe Background Coroutines (`DriveScreens.kt`, `VaultAnd2faTab.kt`, `MainActivity.kt`)**: User actions across Drive, Auto-Sync (e.g. `Free Up Phone Space`), Vault & 2FA, and Settings run on an app-lifetime coroutine scope and ignore Compose `CancellationException` on tab switches — eliminating `"The coroutine scope left the composition"` popups.
 - **Simple Email Recovery Form (`VaultAnd2faTab.kt`, `index.html`)**: Replaces the 5 exposed SMTP fields with a streamlined **Provider (`Gmail / Outlook / Yahoo / Custom`) + Email + App Password** form, tucking Host/Port/Different Recipient under collapsible Advanced SMTP Options.

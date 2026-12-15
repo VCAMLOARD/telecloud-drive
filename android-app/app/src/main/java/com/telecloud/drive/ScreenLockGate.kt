@@ -117,9 +117,20 @@ fun ScreenLockGate(
                         if (s.length <= 6 && s.all { it.isDigit() }) {
                             pinInput = s
                             errMsg = null
-                            if (s.length >= 4 && prefs.verifyPin(s)) {
-                                pinInput = ""
-                                onUnlocked()
+                            val plen = prefs.pinLength
+                            if (plen >= 4 && s.length == plen) {
+                                val lockSec = prefs.pinLockRemainingSec()
+                                if (lockSec > 0) {
+                                    errMsg = "Too many wrong attempts. Try again in ${lockSec}s."
+                                    pinInput = ""
+                                } else if (prefs.attemptPin(s)) {
+                                    pinInput = ""
+                                    onUnlocked()
+                                } else {
+                                    val left = prefs.pinLockRemainingSec()
+                                    errMsg = if (left > 0) "Too many wrong attempts. Locked for ${left}s." else "Incorrect PIN"
+                                    pinInput = ""
+                                }
                             }
                         }
                     },
@@ -139,11 +150,16 @@ fun ScreenLockGate(
                     Button(
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            if (prefs.verifyPin(pinInput)) {
+                            val lockSec = prefs.pinLockRemainingSec()
+                            if (lockSec > 0) {
+                                errMsg = "Too many wrong attempts. Try again in ${lockSec}s."
+                                pinInput = ""
+                            } else if (prefs.attemptPin(pinInput)) {
                                 pinInput = ""
                                 onUnlocked()
                             } else {
-                                errMsg = "Incorrect PIN"
+                                val left = prefs.pinLockRemainingSec()
+                                errMsg = if (left > 0) "Too many wrong attempts. Locked for ${left}s." else "Incorrect PIN"
                                 pinInput = ""
                             }
                         }

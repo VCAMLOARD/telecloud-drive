@@ -165,7 +165,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.8',
+      version: '1.5.9',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -426,7 +426,25 @@ async function handleApi(req, res, u) {
     if (!index.meta.vault) {
       return sendJson(res, 404, { error: 'Encryption vault has not been set up yet.' });
     }
-    const key = abrirCofre(index.meta.vault, body.password);
+    const vf = ws._vaultUnlockFail || (ws._vaultUnlockFail = { count: 0, until: 0 });
+    if (Date.now() < vf.until) {
+      const waitSec = Math.ceil((vf.until - Date.now()) / 1000);
+      res.setHeader('Retry-After', String(waitSec));
+      return sendJson(res, 429, { error: `Too many wrong vault passphrase attempts. Try again in ${waitSec}s.` });
+    }
+    let key;
+    try {
+      key = abrirCofre(index.meta.vault, body.password);
+    } catch (e) {
+      vf.count++;
+      if (vf.count >= 6) {
+        vf.until = Date.now() + 10 * 60 * 1000;
+        vf.count = 0;
+        log(`[${ws.username}] Vault unlock locked for 10 min after repeated wrong passphrases`);
+      }
+      throw e;
+    }
+    vf.count = 0;
     const active2fa = vaultRecovery.enabled2faMethods();
     if (vaultRecovery.state.require2faOnUnlock && active2fa.length > 0) {
       if (!body.twoFactorCode) {
@@ -1176,6 +1194,11 @@ async function handleRequest(req, res) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
   } catch (e) {
+    if (e && (e.message === 'aborted' || e.code === 'ECONNRESET' || e.code === 'ERR_STREAM_PREMATURE_CLOSE')) {
+      // Client disconnected mid-request (normal for phones switching networks) - not a server fault.
+      try { if (!res.writableEnded) res.destroy(); } catch {}
+      return;
+    }
     const codeMap = { ENOENT: 404, EEXIST: 409, EISDIR: 405, ENOTDIR: 409, EPERM: 403, EACCES: 403, EINVAL: 400 };
     const status = e.status || codeMap[e.code] || 500;
     if (status >= 500) log('Server error:', e.stack || e.message);
@@ -1205,7 +1228,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.8 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.9 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 
   if (DIRECT_HTTPS_DOMAIN) {
