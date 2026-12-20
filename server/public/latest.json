@@ -1,0 +1,6 @@
+{
+  "version": "1.5.12",
+  "versionCode": 19,
+  "githubApkUrl": "https://github.com/VCAMLOARD/telecloud-drive/releases/download/v1.5.12/TeleCloud-Universal-Mobile-TV.apk",
+  "releaseNotes": "Built-in in-app Auto-Updater, Family Invite self-signup with personal Telegram Vault, resumable HTTP Range downloads, and 4-frame video face segregation."
+}

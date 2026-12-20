@@ -9,9 +9,23 @@ data class PersonTag(
     val name: String,
     val unnamed: Boolean = false,
     val box: List<Int>? = null,
+    val frameIndex: Int = -1,
     val sampleBox: List<Int>? = null,
     val hasAvatar: Boolean = false,
     val avatarUrl: String = ""
+)
+
+data class AppReleaseInfo(
+    val version: String,
+    val versionCode: Long,
+    val apkUrl: String = "",
+    val githubApkUrl: String = "",
+    val releaseNotes: String = ""
+)
+
+data class InviteInfo(
+    val enabled: Boolean = true,
+    val code: String = ""
 )
 
 data class PersonSummary(

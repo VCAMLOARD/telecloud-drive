@@ -120,8 +120,8 @@ function serveStaticFile(req, res, pathname) {
   const mime = getMime(safePath, 'application/octet-stream');
   const headers = {
     'Content-Type': ext === '.css' ? 'text/css; charset=utf-8' : mime,
-    'Content-Length': st.size,
-    'Cache-Control': ['.html', '.js', '.css', '.apk', '.zip', '.ipynb'].includes(ext) ? 'no-cache' : 'public, max-age=300',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': ['.html', '.js', '.css', '.apk', '.zip', '.ipynb', '.json'].includes(ext) ? 'no-store' : 'public, max-age=300',
   };
   if (path.basename(safePath) === 'video-sw.js') {
     headers['Service-Worker-Allowed'] = '/';
@@ -129,6 +129,30 @@ function serveStaticFile(req, res, pathname) {
   if (ext === '.apk' || ext === '.zip' || ext === '.ipynb') {
     headers['Content-Disposition'] = `attachment; filename="${path.basename(safePath)}"`;
   }
+  const rangeHdr = req.headers.range;
+  if (rangeHdr && req.method === 'GET') {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHdr).trim());
+    if (m) {
+      let start = m[1] ? Number(m[1]) : 0;
+      let end = m[2] ? Number(m[2]) : st.size - 1;
+      if (!m[1] && m[2]) {
+        start = Math.max(0, st.size - Number(m[2]));
+        end = st.size - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= st.size || end < start) {
+        res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
+        res.end();
+        return true;
+      }
+      end = Math.min(end, st.size - 1);
+      headers['Content-Range'] = `bytes ${start}-${end}/${st.size}`;
+      headers['Content-Length'] = end - start + 1;
+      res.writeHead(206, headers);
+      fs.createReadStream(safePath, { start, end }).pipe(res);
+      return true;
+    }
+  }
+  headers['Content-Length'] = st.size;
   res.writeHead(200, headers);
   if (req.method === 'HEAD') return res.end() || true;
   fs.createReadStream(safePath).pipe(res);
@@ -165,11 +189,82 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.11',
+      version: '1.5.12',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
       directHttps: directHttps ? directHttps.status() : { enabled: false },
+    });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/app/latest') {
+    const orig = originOf(req);
+    let meta = {
+      version: '1.5.12',
+      versionCode: 19,
+      githubApkUrl: 'https://github.com/VCAMLOARD/telecloud-drive/releases/download/v1.5.12/TeleCloud-Universal-Mobile-TV.apk',
+      releaseNotes: 'Auto-updater, family self-signup with personal Telegram vault, resumable APK downloads, and 4-frame video face segregation.',
+    };
+    try {
+      const custom = JSON.parse(fs.readFileSync(path.join(PUBLIC_DIR, 'latest.json'), 'utf8'));
+      if (custom && typeof custom === 'object') meta = { ...meta, ...custom };
+    } catch {}
+    return sendJson(res, 200, {
+      ...meta,
+      apkUrl: `${orig}/downloads/TeleCloud.apk`,
+      winZipUrl: `${orig}/downloads/TeleCloud-Windows11-VirtualDrive.zip`,
+    });
+  }
+
+  function ensureInviteConfig() {
+    if (!adminWs.cfg.familyInviteCode) {
+      const rnd = crypto.randomBytes(4).toString('hex').toUpperCase();
+      adminWs.cfg.familyInviteCode = `TC-${rnd}`;
+      if (typeof adminWs.cfg.familyInviteEnabled !== 'boolean') {
+        adminWs.cfg.familyInviteEnabled = true;
+      }
+      adminWs.auth.save();
+    }
+    return {
+      enabled: adminWs.cfg.familyInviteEnabled !== false,
+      code: adminWs.cfg.familyInviteCode,
+    };
+  }
+
+  if (req.method === 'POST' && pathname === '/api/auth/register') {
+    const body = await readJsonBody(req);
+    const ip = adminWs.auth.getClientIp(req);
+    if (adminWs.auth.isRateLimited(ip)) {
+      throw Object.assign(new Error('Too many failed attempts. Try again in 10 minutes.'), { status: 429 });
+    }
+    const inv = ensureInviteConfig();
+    if (!inv.enabled) {
+      throw Object.assign(new Error('Family self-signup is currently disabled by the server admin.'), { status: 403 });
+    }
+    const provided = Buffer.from(String(body.inviteCode || '').trim().toUpperCase(), 'utf8');
+    const expected = Buffer.from(String(inv.code || '').trim().toUpperCase(), 'utf8');
+    if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+      adminWs.auth.recordFailure(ip);
+      throw Object.assign(new Error('Invalid family invite code.'), { status: 403 });
+    }
+    adminWs.auth.clearFailure(ip);
+    const created = manager.createUser({
+      username: body.username,
+      password: body.password,
+      storageMode: 'own',
+    });
+    const loginRes = created.ws.auth.login(created.username, body.password, ip);
+    await created.ws.ensureBooted().catch(() => {});
+    return sendJson(res, 201, {
+      ...loginRes,
+      role: created.role,
+      storageMode: created.ws.storageMode,
+      encryptionMode: created.ws.cfg.encryptionMode || 'vault',
+      vaultEnabled: Boolean(created.ws.index.meta.vault),
+      vaultUnlocked: Boolean(created.ws.storage.masterKey),
+      tgAuthorized: created.ws.storage.authorized,
+      me: created.ws.storage.meInfo,
+      channel: created.ws.storage.channelInfo,
     });
   }
 
@@ -284,6 +379,19 @@ async function handleApi(req, res, u) {
   if (pathname.startsWith('/api/admin/')) {
     if (ws.role !== 'admin') {
       return sendJson(res, 403, { error: 'Admin role required' });
+    }
+    if (req.method === 'GET' && pathname === '/api/admin/invite') {
+      return sendJson(res, 200, ensureInviteConfig());
+    }
+    if (req.method === 'POST' && pathname === '/api/admin/invite') {
+      const body = await readJsonBody(req);
+      ensureInviteConfig();
+      if (typeof body.enabled === 'boolean') adminWs.cfg.familyInviteEnabled = body.enabled;
+      if (body.regenerate) {
+        adminWs.cfg.familyInviteCode = `TC-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      }
+      adminWs.auth.save();
+      return sendJson(res, 200, ensureInviteConfig());
     }
     if (req.method === 'GET' && pathname === '/api/admin/users') {
       return sendJson(res, 200, { users: manager.listUsers() });
@@ -884,6 +992,17 @@ async function handleApi(req, res, u) {
     return sendJson(res, 202, peopleAi.startBatchScan({ paths: body.paths, force: Boolean(body.force) }));
   }
 
+  if (req.method === 'POST' && pathname === '/api/ai/scan-frames') {
+    const body = await readJsonBody(req, 2 * 1024 * 1024);
+    const orig = originOf(req);
+    const ppl = await peopleAi.scanMediaFrames(body.path, body.frames, {
+      origin: orig,
+      username: ws.username,
+      signToken: (target) => auth.signStreamToken(target),
+    });
+    return sendJson(res, 200, { ok: true, people: ppl, status: peopleAi.getStatus() });
+  }
+
   if (req.method === 'POST' && pathname === '/api/fs/mkdir') {
     const body = await readJsonBody(req);
     const target = norm(body.path);
@@ -1260,7 +1379,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.11 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.12 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 
   if (DIRECT_HTTPS_DOMAIN) {

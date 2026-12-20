@@ -1030,8 +1030,18 @@ async function loadShares() {
   }
 }
 
+async function loadInviteInfo() {
+  if (currentRole !== 'admin' || !$('familyInviteCode')) return;
+  try {
+    const inv = await api('/api/admin/invite');
+    $('familyInviteCode').textContent = inv.code || '—';
+    if ($('inviteEnabledChk')) $('inviteEnabledChk').checked = Boolean(inv.enabled);
+  } catch {}
+}
+
 async function loadUsers() {
   if (currentRole !== 'admin') return;
+  loadInviteInfo();
   const data = await api('/api/admin/users');
   const box = $('usersList');
   box.innerHTML = '';
@@ -2042,12 +2052,79 @@ function renderPhotoPeopleList(ppl, thumbUrl) {
 if ($('photoPeopleCloseBtn')) {
   $('photoPeopleCloseBtn').onclick = () => $('photoPeopleModal').classList.add('hidden');
 }
+async function captureVideoKeyframesWeb(videoPath, count = 4) {
+  const signed = await api('/api/fs/sign', { method: 'POST', json: { path: videoPath } });
+  return new Promise((resolve) => {
+    const v = document.createElement('video');
+    v.crossOrigin = 'anonymous';
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'auto';
+    const frames = [];
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try { v.src = ''; v.load(); } catch {}
+      resolve(frames);
+    };
+    const timer = setTimeout(finish, 25000);
+    v.onerror = () => { clearTimeout(timer); finish(); };
+    v.onloadedmetadata = async () => {
+      const dur = Number(v.duration || 0);
+      if (!dur || !Number.isFinite(dur)) { clearTimeout(timer); finish(); return; }
+      const fracs = count === 4 ? [0.15, 0.4, 0.65, 0.85] : [0.25, 0.5, 0.75];
+      for (const f of fracs) {
+        const target = Math.max(0.2, Math.min(dur - 0.2, dur * f));
+        await new Promise((r) => {
+          v.onseeked = () => r();
+          v.currentTime = target;
+          setTimeout(r, 4000);
+        });
+        try {
+          const vw = v.videoWidth || 480;
+          const vh = v.videoHeight || 270;
+          const scale = Math.min(1, 480 / Math.max(vw, vh));
+          const c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(vw * scale));
+          c.height = Math.max(1, Math.round(vh * scale));
+          c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+          const dUrl = c.toDataURL('image/jpeg', 0.8);
+          const b64 = dUrl.split(',')[1] || '';
+          if (b64) frames.push({ dataBase64: b64, mime: 'image/jpeg', dataUrl: dUrl });
+        } catch {}
+      }
+      clearTimeout(timer);
+      finish();
+    };
+    v.src = signed.streamUrl;
+  });
+}
+
 if ($('photoRedetectBtn')) {
   $('photoRedetectBtn').onclick = async () => {
     if (!photoPeopleTargetPath) return;
     try {
-      toast('Re-detecting faces in this photo with Gemini...');
-      await api('/api/ai/scan', { method: 'POST', json: { path: photoPeopleTargetPath } });
+      const isVid = /\.(mp4|m4v|mkv|webm|mov|avi|3gp)$/i.test(photoPeopleTargetPath);
+      let frames = [];
+      if (isVid) {
+        toast('Extracting 4 keyframes from video for face detection...');
+        frames = await captureVideoKeyframesWeb(photoPeopleTargetPath, 4);
+      }
+      if (frames.length) {
+        const resp = await api('/api/ai/scan-frames', {
+          method: 'POST',
+          json: { path: photoPeopleTargetPath, frames: frames.map((x) => ({ dataBase64: x.dataBase64, mime: x.mime })) },
+        });
+        for (const fp of resp.people || []) {
+          if (!fp.hasAvatar && fp.box && fp.frameIndex >= 0 && frames[fp.frameIndex]) {
+            await cropFaceToDataUrl(frames[fp.frameIndex].dataUrl, fp.box, { uploadPersonId: fp.id, hasAvatar: false });
+          }
+        }
+      } else {
+        toast('Re-detecting faces with Gemini...');
+        await api('/api/ai/scan', { method: 'POST', json: { path: photoPeopleTargetPath } });
+      }
       await Promise.all([loadPeople(), loadDir(currentPath)]);
       const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(photoPeopleTargetPath)}`);
       renderPhotoPeopleList(cur.people || [], cur.thumbUrl || '');
@@ -2204,6 +2281,26 @@ $('changePassBtn').onclick = async () => {
     toast('Password updated!');
   } catch (err) { toast(err.message); }
 };
+
+if ($('copyInviteBtn')) {
+  $('copyInviteBtn').onclick = () => {
+    navigator.clipboard?.writeText($('familyInviteCode').textContent || '');
+    toast('Invite code copied!');
+  };
+}
+if ($('regenInviteBtn')) {
+  $('regenInviteBtn').onclick = async () => {
+    const inv = await api('/api/admin/invite', { method: 'POST', json: { regenerate: true } });
+    $('familyInviteCode').textContent = inv.code;
+    toast('Generated new invite code!');
+  };
+}
+if ($('inviteEnabledChk')) {
+  $('inviteEnabledChk').onchange = async () => {
+    await api('/api/admin/invite', { method: 'POST', json: { enabled: $('inviteEnabledChk').checked } });
+    toast($('inviteEnabledChk').checked ? 'Family signup enabled' : 'Family signup paused');
+  };
+}
 
 $('createUserBtn').onclick = async () => {
   try {

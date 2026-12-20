@@ -326,6 +326,37 @@ private fun generateAndUploadEntryThumb(api: ApiClient, e: DriveEntry): Boolean 
     }
 }
 
+private fun extractVideoKeyframes(streamUrl: String, count: Int = 4): List<Pair<Bitmap, ByteArray>> {
+    val out = mutableListOf<Pair<Bitmap, ByteArray>>()
+    val mmr = MediaMetadataRetriever()
+    try {
+        mmr.setDataSource(streamUrl, emptyMap())
+        val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        val fracs = if (durMs > 2000L) {
+            if (count == 4) listOf(0.15, 0.40, 0.65, 0.85) else listOf(0.25, 0.50, 0.75)
+        } else {
+            listOf(0.0)
+        }
+        for (f in fracs) {
+            val timeUs = if (durMs > 2000L) ((durMs * f).toLong().coerceIn(200L, durMs - 200L)) * 1000L else 0L
+            var fr = mmr.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (fr == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                fr = try {
+                    mmr.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 480)
+                } catch (_: Exception) { null }
+            }
+            if (fr != null) {
+                val jpg = bitmapToThumbJpeg(fr, 480)
+                if (jpg != null) out.add(fr to jpg) else fr.recycle()
+            }
+        }
+    } catch (_: Exception) {
+    } finally {
+        try { mmr.release() } catch (_: Exception) {}
+    }
+    return out
+}
+
 private fun randomSharePassword(len: Int = 10): String {
     val chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
     val rnd = SecureRandom()
@@ -1542,14 +1573,44 @@ fun DriveExplorerTab(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val isVideoFile = entry.ext in SyncRule.VIDEO_EXTS
                             OutlinedButton(
                                 enabled = !busyFace,
                                 onClick = {
                                     busyFace = true
                                     scope.launch {
                                         try {
-                                            withContext(Dispatchers.IO) { api.scanSingleFile(entry.path) }
-                                            onNotify("Re-detected faces!")
+                                            withContext(Dispatchers.IO) {
+                                                if (isVideoFile) {
+                                                    val signed = api.signUrls(entry.path)
+                                                    val kfs = extractVideoKeyframes(signed.streamUrl, 4)
+                                                    try {
+                                                        if (kfs.isNotEmpty()) {
+                                                            val detected = api.scanVideoFrames(
+                                                                entry.path,
+                                                                kfs.map { "image/jpeg" to it.second }
+                                                            )
+                                                            for (fp in detected) {
+                                                                if (!fp.hasAvatar && fp.box != null && fp.frameIndex in kfs.indices) {
+                                                                    val src = kfs[fp.frameIndex].first
+                                                                    val cropped = cropFaceBitmap(src, fp.box)
+                                                                    bitmapToThumbJpeg(cropped, 160)?.let { jpg ->
+                                                                        try { api.uploadPersonAvatar(fp.id, jpg) } catch (_: Exception) {}
+                                                                    }
+                                                                    if (cropped !== src) cropped.recycle()
+                                                                }
+                                                            }
+                                                        } else {
+                                                            api.scanSingleFile(entry.path)
+                                                        }
+                                                    } finally {
+                                                        kfs.forEach { try { it.first.recycle() } catch (_: Exception) {} }
+                                                    }
+                                                } else {
+                                                    api.scanSingleFile(entry.path)
+                                                }
+                                            }
+                                            onNotify(if (isVideoFile) "Scanned video keyframes!" else "Re-detected faces!")
                                             refreshFilePeople()
                                             reload(currentPath)
                                         } catch (e: Exception) {
@@ -1560,9 +1621,15 @@ fun DriveExplorerTab(
                                     }
                                 }
                             ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(if (isVideoFile) Icons.Default.Movie else Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text(if (busyFace) "Scanning..." else "Re-detect Faces")
+                                Text(
+                                    when {
+                                        busyFace -> "Scanning..."
+                                        isVideoFile -> "Scan 4 Video Frames"
+                                        else -> "Re-detect Faces"
+                                    }
+                                )
                             }
                         }
                         if (loadingFilePeople) {
@@ -1826,9 +1893,54 @@ fun DriveExplorerTab(
                                 Text(st.scanLastError, style = MaterialTheme.typography.labelSmall, color = Color(0xFF93C5FD))
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.horizontalScroll(rememberScrollState())) {
                             FilterChip(selected = !showUnnamed, onClick = { showUnnamed = false }, label = { Text("Named (${peopleList.count { !it.unnamed }})") })
                             FilterChip(selected = showUnnamed, onClick = { showUnnamed = true }, label = { Text("All Faces (${peopleList.size})") })
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    val vids = entries.filter { !it.isDir && it.ext in SyncRule.VIDEO_EXTS }
+                                    if (vids.isEmpty()) {
+                                        onNotify("No videos in current folder. Open a folder with videos first.")
+                                    } else {
+                                        onNotify("Scanning ${vids.size} video(s) across 4 keyframes each...")
+                                        scope.launch {
+                                            var okCount = 0
+                                            for (v in vids) {
+                                                try {
+                                                    withContext(Dispatchers.IO) {
+                                                        val signed = api.signUrls(v.path)
+                                                        val kfs = extractVideoKeyframes(signed.streamUrl, 4)
+                                                        try {
+                                                            if (kfs.isNotEmpty()) {
+                                                                val det = api.scanVideoFrames(v.path, kfs.map { "image/jpeg" to it.second })
+                                                                for (fp in det) {
+                                                                    if (!fp.hasAvatar && fp.box != null && fp.frameIndex in kfs.indices) {
+                                                                        val src = kfs[fp.frameIndex].first
+                                                                        val cropped = cropFaceBitmap(src, fp.box)
+                                                                        bitmapToThumbJpeg(cropped, 160)?.let { jpg ->
+                                                                            try { api.uploadPersonAvatar(fp.id, jpg) } catch (_: Exception) {}
+                                                                        }
+                                                                        if (cropped !== src) cropped.recycle()
+                                                                    }
+                                                                }
+                                                                okCount++
+                                                            }
+                                                        } finally {
+                                                            kfs.forEach { try { it.first.recycle() } catch (_: Exception) {} }
+                                                        }
+                                                    }
+                                                } catch (_: Exception) {}
+                                            }
+                                            reloadPeople()
+                                            reload(currentPath)
+                                            onNotify("Scanned $okCount/${vids.size} video(s) for faces!")
+                                        }
+                                    }
+                                },
+                                leadingIcon = { Icon(Icons.Default.Movie, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                label = { Text("Scan Videos") }
+                            )
                             if (mergeSource != null) {
                                 FilterChip(selected = true, onClick = { mergeSource = null }, label = { Text("Cancel Merge") })
                             }
@@ -3019,6 +3131,9 @@ fun BackupAndSettingsTab(
     var tempCacheBytes by remember { mutableLongStateOf(getTempCacheBytes(context)) }
 
     var familyUsers by remember { mutableStateOf<List<FamilyUser>>(emptyList()) }
+    var inviteInfo by remember { mutableStateOf<InviteInfo?>(null) }
+    var updateDialogRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
     var newFamUser by remember { mutableStateOf("") }
     var newFamPass by remember { mutableStateOf("") }
     var newFamSharedTg by remember { mutableStateOf(true) }
@@ -3050,6 +3165,7 @@ fun BackupAndSettingsTab(
                 }
                 if (st.role == "admin") {
                     familyUsers = withContext(Dispatchers.IO) { api.listUsers() }
+                    inviteInfo = withContext(Dispatchers.IO) { try { api.getInviteInfo() } catch (_: Exception) { null } }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -3065,6 +3181,40 @@ fun BackupAndSettingsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         LiveTransferBanner()
+
+        // 0. App Auto-Updater Card
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("App Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Installed: v${AppUpdater.installedVersionName(context)}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                }
+                Button(enabled = !checkingUpdate, onClick = {
+                    checkingUpdate = true
+                    scope.launch {
+                        try {
+                            val rel = withContext(Dispatchers.IO) { api.getLatestAppRelease() }
+                            val curCode = AppUpdater.installedVersionCode(context)
+                            if (rel.versionCode > curCode) {
+                                updateDialogRelease = rel
+                            } else {
+                                onNotify("You're already on the latest version (v${AppUpdater.installedVersionName(context)})")
+                            }
+                        } catch (e: Exception) {
+                            onNotify("Update check failed: ${e.message}")
+                        } finally {
+                            checkingUpdate = false
+                        }
+                    }
+                }) {
+                    Text(if (checkingUpdate) "Checking..." else "Check for Update")
+                }
+            }
+        }
 
         // 1. Storage & Temp Cache Cleanup Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
@@ -3248,7 +3398,45 @@ fun BackupAndSettingsTab(
                         Spacer(Modifier.width(8.dp))
                         Text("Family Multi-User Accounts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     }
-                    Text("Create private accounts for family members. Keep 'Use Host Telegram' ON for zero setup, or turn it OFF so they link their own Telegram.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                    Text("Create private accounts for family members. Or share the Invite Code below so they can tap 'Create Personal Account' and link their own Telegram vault.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                    inviteInfo?.let { inv ->
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF0F2942))) {
+                            Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Family Invite Code: ${inv.code}", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                                    Switch(checked = inv.enabled, onCheckedChange = { en ->
+                                        scope.launch {
+                                            try {
+                                                inviteInfo = withContext(Dispatchers.IO) { api.updateInviteInfo(enabled = en) }
+                                                onNotify(if (en) "Family signup enabled" else "Family signup paused")
+                                            } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                                        }
+                                    })
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(onClick = {
+                                        clipboard.setText(AnnotatedString(inv.code))
+                                        onNotify("Invite code copied!")
+                                    }) { Text("Copy Code") }
+                                    OutlinedButton(onClick = {
+                                        val txt = "Join my TeleCloud Drive!\nServer URL: ${prefs.serverUrl}\nInvite Code: ${inv.code}\nAPK Download: https://github.com/VCAMLOARD/telecloud-drive/releases/latest\n\nOpen app -> Create Personal Account -> link your own Telegram account for your private vault."
+                                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, txt)
+                                        }, "Share Family Invite"))
+                                    }) { Text("Share Invite") }
+                                    TextButton(onClick = {
+                                        scope.launch {
+                                            try {
+                                                inviteInfo = withContext(Dispatchers.IO) { api.updateInviteInfo(regenerate = true) }
+                                                onNotify("Generated new invite code")
+                                            } catch (e: Exception) { onNotify(e.message ?: "Failed") }
+                                        }
+                                    }) { Text("New Code") }
+                                }
+                            }
+                        }
+                    }
                     OutlinedTextField(value = newFamUser, onValueChange = { newFamUser = it }, label = { Text("Username (e.g. sister)") }, singleLine = true)
                     OutlinedTextField(value = newFamPass, onValueChange = { newFamPass = it }, label = { Text("Password (min 8 chars)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
@@ -3305,15 +3493,26 @@ fun BackupAndSettingsTab(
             }
         }
 
-        // 5. Secondary Telegram Account Card
+        // 5. Personal Telegram Storage Account Card
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Secondary Telegram Storage Account", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("Your Personal Telegram Storage", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(
                     if (status?.tgAuthorized == true) "Connected: ${status?.tgName} (${status?.tgPhone}) • ${status?.channelTitle}"
-                    else "Not linked yet. Enter API keys from my.telegram.org.",
-                    color = Color(0xFF94A3B8)
+                    else "Not linked yet. Get API ID & Hash from my.telegram.org (API development tools) to store files privately in your own Telegram.",
+                    color = if (status?.tgAuthorized == true) Color(0xFF4ADE80) else Color(0xFFFBBF24)
                 )
+                if (status?.tgAuthorized == true && status?.role != "admin") {
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { api.logoutTelegram() }
+                                onNotify("Disconnected Telegram. You can link another number below.")
+                                loadStatus()
+                            } catch (e: Exception) { onNotify(e.message ?: "Logout failed") }
+                        }
+                    }) { Text("Disconnect / Change Telegram Number") }
+                }
                 if (status?.tgAuthorized != true) {
                     OutlinedTextField(value = tgApiId, onValueChange = { tgApiId = it }, label = { Text("API ID") }, singleLine = true)
                     OutlinedTextField(value = tgApiHash, onValueChange = { tgApiHash = it }, label = { Text("API Hash") }, singleLine = true)
@@ -3407,6 +3606,15 @@ fun BackupAndSettingsTab(
                 }
             }
         }
+    }
+
+    updateDialogRelease?.let { rel ->
+        UpdateAvailableDialog(
+            context = context,
+            release = rel,
+            onNotify = onNotify,
+            onDismiss = { updateDialogRelease = null }
+        )
     }
 
     if (showPinDialog) {

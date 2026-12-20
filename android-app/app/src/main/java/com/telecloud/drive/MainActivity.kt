@@ -27,6 +27,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -91,6 +92,7 @@ class MainActivity : FragmentActivity() {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     var loggedIn by remember { mutableStateOf(prefs.authToken.isNotBlank() && prefs.serverUrl.isNotBlank()) }
                     var selectedTab by remember { mutableIntStateOf(0) }
+                    var pendingUpdate by remember { mutableStateOf<AppReleaseInfo?>(null) }
                     val sharedUris by sharedUrisState
                     val locked by appLockedState
                     val scope = rememberCoroutineScope()
@@ -115,15 +117,33 @@ class MainActivity : FragmentActivity() {
                                 notify("Switched to fast Direct HTTPS!")
                             }
                         }
+                        if (loggedIn) {
+                            val upd = withContext(Dispatchers.IO) {
+                                try {
+                                    val rel = api.getLatestAppRelease()
+                                    if (rel.versionCode > AppUpdater.installedVersionCode(this@MainActivity)) rel else null
+                                } catch (_: Exception) { null }
+                            }
+                            if (upd != null) pendingUpdate = upd
+
+                            val st = withContext(Dispatchers.IO) {
+                                try { api.getStatus() } catch (_: Exception) { null }
+                            }
+                            if (st != null && !st.tgAuthorized) {
+                                selectedTab = 3
+                                notify("Link your personal Telegram account below to activate your private vault.")
+                            }
+                        }
                     }
 
                     if (!loggedIn) {
                         LoginScreen(
                             prefs = prefs,
                             api = api,
-                            onSuccess = {
+                            onSuccess = { openSetup ->
                                 loggedIn = true
                                 appLockedState.value = prefs.hasPin()
+                                if (openSetup) selectedTab = 3
                             }
                         )
                     } else if (locked && prefs.hasPin()) {
@@ -266,6 +286,14 @@ class MainActivity : FragmentActivity() {
                                 }
                             )
                         }
+                        pendingUpdate?.let { rel ->
+                            UpdateAvailableDialog(
+                                context = this@MainActivity,
+                                release = rel,
+                                onNotify = ::notify,
+                                onDismiss = { pendingUpdate = null }
+                            )
+                        }
                     }
                 }
             }
@@ -324,9 +352,12 @@ class MainActivity : FragmentActivity() {
 private fun LoginScreen(
     prefs: AppPrefs,
     api: ApiClient,
-    onSuccess: () -> Unit
+    onSuccess: (Boolean) -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var createMode by remember { mutableStateOf(false) }
     var serverUrl by remember { mutableStateOf(prefs.serverUrl) }
+    var inviteCode by remember { mutableStateOf("") }
     var username by remember { mutableStateOf(prefs.username) }
     var password by remember { mutableStateOf("") }
     var err by remember { mutableStateOf<String?>(null) }
@@ -338,10 +369,19 @@ private fun LoginScreen(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF111827))
         ) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Default.Cloud, contentDescription = null, tint = Color(0xFF38BDF8))
-                Text("TeleCloud Drive v1.1", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Connect to your personal cloud drive (Phone, Tablet & Android TV).", color = Color(0xFF94A3B8))
+                Text("TeleCloud Drive v${AppUpdater.installedVersionName(context)}", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text(
+                    if (createMode) "Create your private account with an Invite Code, then link your own Telegram vault."
+                    else "Connect to your personal cloud drive (Phone, Tablet & Android TV).",
+                    color = Color(0xFF94A3B8),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !createMode, onClick = { createMode = false; err = null }, label = { Text("Sign In") })
+                    FilterChip(selected = createMode, onClick = { createMode = true; err = null }, label = { Text("Create Personal Account") })
+                }
                 OutlinedTextField(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },
@@ -350,17 +390,27 @@ private fun LoginScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (createMode) {
+                    OutlinedTextField(
+                        value = inviteCode,
+                        onValueChange = { inviteCode = it },
+                        label = { Text("Family Invite Code (from host)") },
+                        placeholder = { Text("TC-XXXXXXXX") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
-                    label = { Text("Username") },
+                    label = { Text(if (createMode) "Choose Username (lowercase)" else "Username") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text("Password") },
+                    label = { Text(if (createMode) "Choose Password (min 8 chars)" else "Password") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -376,20 +426,33 @@ private fun LoginScreen(
                         err = null
                         scope.launch {
                             try {
-                                withContext(Dispatchers.IO) {
-                                    api.login(serverUrl, username, password)
+                                if (createMode) {
+                                    val tgReady = withContext(Dispatchers.IO) {
+                                        api.register(serverUrl, inviteCode, username, password)
+                                    }
+                                    onSuccess(!tgReady)
+                                } else {
+                                    withContext(Dispatchers.IO) {
+                                        api.login(serverUrl, username, password)
+                                    }
+                                    onSuccess(false)
                                 }
-                                onSuccess()
                             } catch (e: Exception) {
                                 if (e is kotlinx.coroutines.CancellationException) throw e
-                                err = e.message ?: "Login failed"
+                                err = e.message ?: if (createMode) "Signup failed" else "Login failed"
                             } finally {
                                 busy = false
                             }
                         }
                     }
                 ) {
-                    Text(if (busy) "Connecting..." else "Sign In")
+                    Text(
+                        when {
+                            busy -> "Connecting..."
+                            createMode -> "Create Account & Link Telegram"
+                            else -> "Sign In"
+                        }
+                    )
                 }
             }
         }

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TeleCloud Drive v1.5.11</title>
+  <title>TeleCloud Drive v1.5.12</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -433,7 +433,7 @@
             </div>
           </div>
           <div class="panel-card">
-            <h2>Download &amp; Share Native Apps (v1.5.11)</h2>
+            <h2>Download &amp; Share Native Apps (v1.5.12)</h2>
             <p>Install on Android Phone, Smart Android TV (Mi Box), or Windows 11 Laptop (Icedrive-style T:\ Virtual Drive). Copy the links below to share with family or transfer to your PC.</p>
             <div style="display:flex;flex-direction:column;gap:10px">
               <div style="display:flex;gap:8px">
@@ -470,8 +470,16 @@
               <button id="createUserBtn" class="primary">Create Family Account</button>
             </div>
             <div style="background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px">
-              <h3 style="margin:0 0 8px">How Family Members Sign In</h3>
-              <p style="font-size:13px">Send them the TeleCloud APK or Windows ZIP download link and this server URL along with their username & password. Once logged in, they link their own secondary Telegram account in the Telegram tab.</p>
+              <h3 style="margin:0 0 8px">Family Self-Signup Invite Code</h3>
+              <p style="font-size:13px">Let family members install the app, tap <strong>Create Personal Account</strong>, enter this invite code, and link their own private Telegram account &amp; vault.</p>
+              <label class="check-item" style="margin-bottom:8px">
+                <input type="checkbox" id="inviteEnabledChk" checked> Allow Family Self-Signup
+              </label>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <code id="familyInviteCode" class="code-pill" style="font-size:15px;font-weight:700">Loading...</code>
+                <button id="copyInviteBtn" type="button">Copy Code</button>
+                <button id="regenInviteBtn" type="button">Regenerate</button>
+              </div>
             </div>
           </div>
           <div id="usersList"></div>

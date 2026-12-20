@@ -1,4 +1,4 @@
-# TeleCloud Drive (v1.5.11)
+# TeleCloud Drive (v1.5.12)
 
 **TeleCloud Drive** is a self-hosted, cross-platform personal cloud storage system powered by a private Telegram channel — inspired by **Tele2Drive** and **Icedrive**.
 
@@ -6,7 +6,13 @@ Access your files seamlessly from **Android Phones**, **Smart Android TVs**, **W
 
 ---
 
-## What's New in v1.5.11 (Google Photos–Style People Segregation & Gemini 4 Helium)
+## What's New in v1.5.12 (Auto-Updater, Family Self-Signup & 4-Frame Video Face Segregation)
+- **Resumable APK / ZIP Downloads (`server.js`)**: Adds `Accept-Ranges: bytes` and HTTP `206 Partial Content` Range support (plus `no-store`) to static file downloads so Android Chrome and DownloadManager download/resume installers reliably without stalling.
+- **Built-In In-App Auto-Updater (`AppUpdater.kt`, `GET /api/app/latest`)**: Automatically checks for newer releases on launch (plus a manual **Check for Update** button in Settings), downloads the APK with live `%` progress (preferring fast GitHub Release CDN with direct server fallback), and launches Android's native installer in place via `FileProvider`.
+- **Family Self-Signup with Personal Telegram Vault (`POST /api/auth/register`, `GET/POST /api/admin/invite`)**: Adds a **Create Personal Account** tab on the Android login screen using an admin-controlled **Family Invite Code** (rate-limited, timing-safe check). Family members immediately enter their own isolated workspace and are guided straight to linking their own personal Telegram account & encrypted vault.
+- **Multi-Frame Video Face Segregation (`POST /api/ai/scan-frames`)**: Extracts up to 4 keyframes across each video (`15%`, `40%`, `65%`, `85%`) on Android (`MediaMetadataRetriever`) and Web (`<video>` canvas) so Gemini detects everyone appearing anywhere in a video in one call and crops crisp face avatars from the clearest frame.
+
+## Highlights from v1.5.11 (Google Photos–Style People Segregation & Gemini 4 Helium)
 - **Cropped Face Avatars (Android & Web)**: People chips, the People grid, and photo face lists now crop individual faces directly from `[ymin, xmin, ymax, xmax]` boxes instead of repeating the full uncropped group photo, and automatically cache compact 160x160 JPEG crops on the server (`/api/ai/people/:id/avatar`) so Gemini receives real single-face references on future scans.
 - **Fix Names Inside Any Photo (`POST /api/ai/file/reassign`, `DELETE /api/ai/people/:id`)**: Adds a floating **👤 People in Photo** button inside the Android photo/video viewer and upgrades Web preview's **People in Photo** modal so each detected face can be named, switched to an existing person (single-photo fix or cluster merge across all photos), removed, or re-detected right from the photo.
 - **Google Photos People Grid & Smart Duplicate Merge (`POST /api/ai/people/automerge`)**: Replaces the cramped Android people list with a full-width 2-column cropped-face grid (`Named` / `All Faces` filter, quick-merge chips when renaming, active segregation banner showing `"<Name> • X item(s)"`) and adds **Smart Merge** to consolidate duplicate unnamed clusters while protecting named people.

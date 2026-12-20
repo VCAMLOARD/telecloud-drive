@@ -147,6 +147,60 @@ class ApiClient(private val prefs: AppPrefs) {
         return token
     }
 
+    fun register(serverUrl: String, inviteCode: String, username: String, password: String): Boolean {
+        val cleanUrl = requireSafeServerUrl(serverUrl)
+        val body = JSONObject()
+            .put("inviteCode", inviteCode.trim())
+            .put("username", username.trim().lowercase())
+            .put("password", password)
+            .toString()
+            .toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url("$cleanUrl/api/auth/register")
+            .post(body)
+            .build()
+        val res = execJson(req)
+        val token = res.getString("token")
+        prefs.serverUrl = cleanUrl
+        prefs.username = res.optString("username", username.trim().lowercase())
+        prefs.authToken = token
+        return res.optBoolean("tgAuthorized", false)
+    }
+
+    fun getLatestAppRelease(): AppReleaseInfo {
+        val req = Request.Builder().url("${baseUrl()}/api/app/latest").get().build()
+        val o = execJson(req)
+        return AppReleaseInfo(
+            version = o.optString("version", "1.0.0"),
+            versionCode = o.optLong("versionCode", 0L),
+            apkUrl = o.optString("apkUrl", ""),
+            githubApkUrl = o.optString("githubApkUrl", ""),
+            releaseNotes = o.optString("releaseNotes", "")
+        )
+    }
+
+    fun getInviteInfo(): InviteInfo {
+        val o = authGet("/api/admin/invite")
+        return InviteInfo(
+            enabled = o.optBoolean("enabled", true),
+            code = o.optString("code", "")
+        )
+    }
+
+    fun updateInviteInfo(enabled: Boolean? = null, regenerate: Boolean = false): InviteInfo {
+        val p = JSONObject().put("regenerate", regenerate)
+        if (enabled != null) p.put("enabled", enabled)
+        val o = authPost("/api/admin/invite", p)
+        return InviteInfo(
+            enabled = o.optBoolean("enabled", true),
+            code = o.optString("code", "")
+        )
+    }
+
+    fun logoutTelegram() {
+        authPost("/api/tg/logout", JSONObject())
+    }
+
     fun getStatus(): ServerStatus {
         val o = authGet("/api/status")
         val tg = o.getJSONObject("tg")
@@ -203,6 +257,7 @@ class ApiClient(private val prefs: AppPrefs) {
                         name = po.optString("name"),
                         unnamed = po.optBoolean("unnamed", false),
                         box = parseBox(po.optJSONArray("box")),
+                        frameIndex = po.optInt("frameIndex", -1),
                         sampleBox = parseBox(po.optJSONArray("sampleBox")),
                         hasAvatar = po.optBoolean("hasAvatar", false),
                         avatarUrl = po.optString("avatarUrl", "")
@@ -763,6 +818,7 @@ class ApiClient(private val prefs: AppPrefs) {
                 name = po.optString("name"),
                 unnamed = po.optBoolean("unnamed", false),
                 box = parseBox(po.optJSONArray("box")),
+                frameIndex = po.optInt("frameIndex", -1),
                 sampleBox = parseBox(po.optJSONArray("sampleBox")),
                 hasAvatar = po.optBoolean("hasAvatar", false),
                 avatarUrl = po.optString("avatarUrl", "")
@@ -786,6 +842,32 @@ class ApiClient(private val prefs: AppPrefs) {
 
     fun scanSingleFile(path: String) {
         authPost("/api/ai/scan", JSONObject().put("path", path))
+    }
+
+    fun scanVideoFrames(path: String, frames: List<Pair<String, ByteArray>>): List<PersonTag> {
+        val arr = JSONArray()
+        for ((mime, bytes) in frames) {
+            arr.put(
+                JSONObject()
+                    .put("mime", mime)
+                    .put("dataBase64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+            )
+        }
+        val o = authPost("/api/ai/scan-frames", JSONObject().put("path", path).put("frames", arr))
+        val pa = o.optJSONArray("people") ?: JSONArray()
+        return (0 until pa.length()).mapNotNull { i ->
+            val po = pa.optJSONObject(i) ?: return@mapNotNull null
+            PersonTag(
+                id = po.optString("id"),
+                name = po.optString("name"),
+                unnamed = po.optBoolean("unnamed", false),
+                box = parseBox(po.optJSONArray("box")),
+                frameIndex = po.optInt("frameIndex", -1),
+                sampleBox = parseBox(po.optJSONArray("sampleBox")),
+                hasAvatar = po.optBoolean("hasAvatar", false),
+                avatarUrl = po.optString("avatarUrl", "")
+            )
+        }
     }
 
     fun deletePerson(personId: String) {

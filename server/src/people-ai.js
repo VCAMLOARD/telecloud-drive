@@ -235,6 +235,7 @@ class PeopleAiStore {
         name: p.name,
         unnamed: Boolean(p.unnamed),
         box: det.box || null,
+        frameIndex: typeof det.frameIndex === 'number' ? det.frameIndex : -1,
         sampleBox: p.sampleBox || null,
         hasAvatar,
         avatarUrl,
@@ -689,6 +690,138 @@ class PeopleAiStore {
       try { this.onMediaAnalyzed(p, node, { ocrText, tags }); } catch {}
     }
     return this.getFilePeople(p);
+  }
+
+  async scanMediaFrames(filePath, frames = [], linkOpts = {}) {
+    this._requireAiReady();
+    const p = norm(filePath);
+    const node = this.index.get(p);
+    if (!node || node.type !== 'file') throw Object.assign(new Error('File not found'), { status: 404 });
+    const cleanFrames = (Array.isArray(frames) ? frames : [])
+      .slice(0, 4)
+      .filter((f) => f && typeof f.dataBase64 === 'string' && f.dataBase64.length > 100);
+    if (!cleanFrames.length) {
+      return this.scanFile(p);
+    }
+
+    const countMap = new Map();
+    for (const entry of Object.values(this.data.media)) {
+      for (const det of entry.detections || []) {
+        if (det.personId) countMap.set(det.personId, (countMap.get(det.personId) || 0) + 1);
+      }
+    }
+    const knownPeople = Object.values(this.data.people)
+      .filter((x) => (countMap.get(x.id) || 0) > 0 || !x.unnamed)
+      .sort((a, b) => {
+        if (a.unnamed !== b.unnamed) return a.unnamed ? 1 : -1;
+        const cb = countMap.get(b.id) || 0;
+        const ca = countMap.get(a.id) || 0;
+        if (cb !== ca) return cb - ca;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      })
+      .slice(0, 24);
+
+    const parts = [];
+    const catalogDesc = [];
+    let refImgs = 0;
+    for (const person of knownPeople) {
+      const hasCrop = Boolean(person.avatarFile && fs.existsSync(path.join(this.avatarsDir, path.basename(person.avatarFile))));
+      const boxNote = !hasCrop && Array.isArray(person.sampleBox) ? `, faceBox=[${person.sampleBox.join(',')}]` : '';
+      catalogDesc.push(`- id="${person.id}", name="${person.name}", cue="${person.description || ''}"${boxNote}`);
+      if (refImgs < 12) {
+        const av = this.getAvatar(person.id);
+        if (av && av.buf && av.buf.length <= 200 * 1024) {
+          const focusNote = av.box ? ` Focus ONLY on the face at box [${av.box.join(',')}].` : ' Cropped close-up.';
+          parts.push({ text: `Reference person id="${person.id}" (${person.name}).${focusNote}` });
+          parts.push({ inlineData: { mimeType: av.mime, data: av.buf.toString('base64') } });
+          refImgs++;
+        }
+      }
+    }
+
+    const promptText = [
+      `Analyze ALL ${cleanFrames.length} VIDEO KEYFRAMES below (indexed 0..${cleanFrames.length - 1}) and identify EVERY unique clearly visible foreground human face appearing across ANY of the frames (skip tiny blurry bystanders/posters).`,
+      'Also return short OCR text and scene/object tags across the video.',
+      catalogDesc.length
+        ? `Known people catalog:\n${catalogDesc.join('\n')}\nMatch a detected face to an existing person id whenever it is the same individual across angles/lighting/frames. Do NOT duplicate people.`
+        : 'No known people yet; set matchedPersonId to null for each unique person.',
+      'List each unique person ONCE using the clearest frame where their face is largest/sharpest.',
+      'Return JSON: {"people":[{"matchedPersonId":string|null,"labelHint":string,"frameIndex":number,"box":[ymin,xmin,ymax,xmax]}],"ocrText":string,"tags":string[]}',
+      'Coordinates MUST be tight integer 0..1000 face boxes (never null).',
+    ].join('\n\n');
+
+    parts.push({ text: `${promptText}\n\nVIDEO (${path.basename(p)}):` });
+    cleanFrames.forEach((f, idx) => {
+      parts.push({ text: `VIDEO FRAME frameIndex=${idx}:` });
+      parts.push({ inlineData: { mimeType: f.mime || 'image/jpeg', data: f.dataBase64 } });
+    });
+
+    const { raw, model } = await this._geminiGenerateContent(parts, {
+      responseMimeType: 'application/json',
+      temperature: 0.1,
+    }, 60000);
+
+    const textOut = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
+    let parsed;
+    try {
+      parsed = JSON.parse(textOut);
+    } catch {
+      const m = /\{[\s\S]*\}/.exec(textOut);
+      parsed = m ? JSON.parse(m[0]) : { people: [] };
+    }
+
+    const detectedList = Array.isArray(parsed.people) ? parsed.people : [];
+    const detections = [];
+    const seenPid = new Set();
+    const now = Date.now();
+
+    for (const item of detectedList) {
+      let pid = item.matchedPersonId && this.data.people[item.matchedPersonId] ? item.matchedPersonId : null;
+      const box = Array.isArray(item.box) && item.box.length === 4 ? item.box.map((n) => Math.max(0, Math.min(1000, Math.round(Number(n) || 0)))) : null;
+      const fIdx = Math.max(0, Math.min(cleanFrames.length - 1, Math.round(Number(item.frameIndex) || 0)));
+      const hint = String(item.labelHint || '').trim().slice(0, 80);
+
+      if (!pid) {
+        pid = `p_${crypto.randomBytes(6).toString('hex')}`;
+        const num = this.data.nextPersonNum++;
+        this.data.people[pid] = {
+          id: pid,
+          name: `Person ${num}`,
+          unnamed: true,
+          description: hint,
+          samplePath: p,
+          sampleBox: box,
+          avatarFile: '',
+          createdAt: now,
+          updatedAt: now,
+        };
+      } else {
+        if (seenPid.has(pid)) continue;
+        const existing = this.data.people[pid];
+        if (!existing.description && hint) existing.description = hint;
+        if (!existing.samplePath) {
+          existing.samplePath = p;
+          existing.sampleBox = box;
+        }
+        existing.updatedAt = now;
+      }
+      seenPid.add(pid);
+      detections.push({ personId: pid, box, frameIndex: fIdx, note: hint });
+    }
+
+    this.data.media[keyOf(p)] = {
+      path: p,
+      scannedAt: now,
+      model,
+      detections,
+    };
+    this._save();
+    if (this.onMediaAnalyzed) {
+      const ocrText = String(parsed.ocrText || '').trim();
+      const tags = Array.isArray(parsed.tags) ? parsed.tags.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      try { this.onMediaAnalyzed(p, node, { ocrText, tags }); } catch {}
+    }
+    return this.getFilePeople(p, linkOpts);
   }
 
   startBatchScan({ paths = null, force = false } = {}) {
