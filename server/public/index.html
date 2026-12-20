@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TeleCloud Drive v1.5.10</title>
+  <title>TeleCloud Drive v1.5.11</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -121,14 +121,16 @@
             <div class="field">
               <label>Gemini Vision Model</label>
               <select id="aiGeminiModel">
-                <option value="gemini-4-hydrogen">gemini-4-hydrogen (Recommended — Fast, Balanced Multimodal)</option>
-                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fastest, Lowest-Cost Batch Scan)</option>
+                <option value="gemini-4-helium">gemini-4-helium (Recommended — Primary Fast Vision &amp; Face Matching)</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fastest, Lowest-Cost Batch Scan / Fallback)</option>
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen (Balanced Multimodal)</option>
                 <option value="gemini-4-neon">gemini-4-neon (Frontier Accuracy — Paid Tier)</option>
               </select>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button id="saveAiConfigBtn" class="primary">Save AI Settings</button>
               <button id="scanPeopleBtn" class="warn-btn">✨ Scan Media for People</button>
+              <button id="autoMergePeopleBtn">🤖 Smart Merge Duplicates</button>
             </div>
             <div id="aiScanStatusBox" class="code-pill hidden" style="margin-top:12px"></div>
             <hr style="border-color:var(--border);margin:14px 0">
@@ -148,8 +150,11 @@
 
         <div class="panel-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
-            <h2 style="margin:0">Detected People (Click a person to filter Drive)</h2>
-            <button id="refreshPeopleBtn">↻ Refresh People</button>
+            <h2 style="margin:0">Detected People (Tap a face to view all their photos)</h2>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+              <label class="check-item" style="font-size:13px"><input type="checkbox" id="showUnnamedPeopleChk" checked> Show unnamed faces</label>
+              <button id="refreshPeopleBtn">↻ Refresh People</button>
+            </div>
           </div>
           <div id="peopleGrid" class="people-grid"></div>
         </div>
@@ -428,7 +433,7 @@
             </div>
           </div>
           <div class="panel-card">
-            <h2>Download &amp; Share Native Apps (v1.5.10)</h2>
+            <h2>Download &amp; Share Native Apps (v1.5.11)</h2>
             <p>Install on Android Phone, Smart Android TV (Mi Box), or Windows 11 Laptop (Icedrive-style T:\ Virtual Drive). Copy the links below to share with family or transfer to your PC.</p>
             <div style="display:flex;flex-direction:column;gap:10px">
               <div style="display:flex;gap:8px">
@@ -487,7 +492,7 @@
               <button id="previewSaveBtn">⬇️ Save to Device</button>
               <button id="previewShareBtn">🔗 Share Public Link</button>
               <button id="previewAskAiBtn">✨ Ask Gemini</button>
-              <button id="previewPeopleBtn">👤 Tag People</button>
+              <button id="previewPeopleBtn">👤 People in Photo</button>
               <button id="previewDelBtn" class="danger">🗑️ Delete Permanently</button>
             </div>
           </div>
@@ -496,6 +501,30 @@
       </div>
       <div id="previewAiBox" class="hidden" style="padding:10px 14px;background:rgba(56,189,248,.12);border-bottom:1px solid var(--border);font-size:13px;white-space:pre-wrap"></div>
       <div class="modal-body" id="previewBody"></div>
+    </div>
+  </div>
+
+  <!-- PEOPLE IN PHOTO MODAL (Google Photos Style) -->
+  <div id="photoPeopleModal" class="modal-backdrop hidden">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <strong id="photoPeopleTitle">People in this Photo</strong>
+        <button id="photoPeopleCloseBtn">✕</button>
+      </div>
+      <div class="modal-body" style="max-height:78vh;overflow-y:auto">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+          <button id="photoRedetectBtn" class="primary">↻ Re-detect Faces</button>
+        </div>
+        <div id="photoPeopleList" style="display:flex;flex-direction:column;gap:10px"></div>
+        <hr style="border-color:var(--border);margin:14px 0">
+        <div class="field">
+          <label>Tag Another Person in This Photo</label>
+          <div style="display:flex;gap:8px">
+            <input id="photoAddPersonInput" type="text" placeholder="Type name (e.g. Mom, Dad, Kenil)">
+            <button id="photoAddPersonBtn">Tag</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

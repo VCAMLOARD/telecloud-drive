@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -90,9 +91,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -131,6 +135,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -174,6 +179,36 @@ private object ThumbMemCache {
     fun clear() = cache.evictAll()
 }
 
+private object AvatarUploadTracker {
+    val uploadedIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+}
+
+private fun cropFaceBitmap(src: Bitmap, box: List<Int>?, padFraction: Float = 0.28f): Bitmap {
+    if (box == null || box.size != 4 || box[2] <= box[0] || box[3] <= box[1]) return src
+    val w = src.width.coerceAtLeast(1)
+    val h = src.height.coerceAtLeast(1)
+    val bx = (box[1] / 1000f) * w
+    val by = (box[0] / 1000f) * h
+    val bw = ((box[3] - box[1]) / 1000f) * w
+    val bh = ((box[2] - box[0]) / 1000f) * h
+    val side = minOf(maxOf(w, h).toFloat(), maxOf(bw, bh) * (1f + padFraction * 2f)).coerceAtLeast(16f)
+    val cx = bx + bw / 2f
+    val cy = by + bh / 2f
+    val cropSide = minOf(side, w.toFloat(), h.toFloat()).toInt().coerceAtLeast(1)
+    val sx = (cx - cropSide / 2f).toInt().coerceIn(0, (w - cropSide).coerceAtLeast(0))
+    val sy = (cy - cropSide / 2f).toInt().coerceIn(0, (h - cropSide).coerceAtLeast(0))
+    return try {
+        val cut = Bitmap.createBitmap(src, sx, sy, cropSide, cropSide)
+        if (cut !== src) {
+            val scaled = Bitmap.createScaledBitmap(cut, 160, 160, true)
+            if (scaled !== cut) cut.recycle()
+            scaled
+        } else cut
+    } catch (_: Exception) {
+        src
+    }
+}
+
 @Composable
 private fun RemoteThumbOrIcon(
     api: ApiClient,
@@ -182,7 +217,10 @@ private fun RemoteThumbOrIcon(
     fallbackIcon: ImageVector,
     fallbackTint: Color,
     modifier: Modifier,
-    iconSize: androidx.compose.ui.unit.Dp
+    iconSize: androidx.compose.ui.unit.Dp,
+    cropBox: List<Int>? = null,
+    uploadAvatarPersonId: String? = null,
+    hasServerAvatar: Boolean = false
 ) {
     var bmp by remember(cacheKey, thumbUrl) { mutableStateOf(ThumbMemCache.get(cacheKey)) }
     LaunchedEffect(cacheKey, thumbUrl) {
@@ -190,7 +228,21 @@ private fun RemoteThumbOrIcon(
             val loaded = withContext(Dispatchers.IO) {
                 try {
                     val bytes = api.fetchBinaryUrl(thumbUrl) ?: return@withContext null
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
+                    if (cropBox != null && !hasServerAvatar) {
+                        val cropped = cropFaceBitmap(raw, cropBox)
+                        if (cropped !== raw) {
+                            if (uploadAvatarPersonId != null && AvatarUploadTracker.uploadedIds.add(uploadAvatarPersonId)) {
+                                bitmapToThumbJpeg(cropped, 160)?.let { jpg ->
+                                    try { api.uploadPersonAvatar(uploadAvatarPersonId, jpg) } catch (_: Exception) {}
+                                }
+                            }
+                            raw.recycle()
+                        }
+                        cropped
+                    } else {
+                        raw
+                    }
                 } catch (_: Exception) {
                     null
                 }
@@ -1020,22 +1072,51 @@ fun DriveExplorerTab(
                     label = { Text("All") }
                 )
                 peopleList.forEach { person ->
+                    val avKey = if (person.hasAvatar) "av:${person.id}:srv" else "av:${person.id}:${person.sampleBox?.joinToString(",") ?: "full"}"
                     FilterChip(
                         selected = activePersonId == person.id,
                         onClick = { filterByPerson(person.id) },
                         leadingIcon = {
                             RemoteThumbOrIcon(
                                 api = api,
-                                cacheKey = "av:${person.id}",
+                                cacheKey = avKey,
                                 thumbUrl = person.avatarUrl,
                                 fallbackIcon = Icons.Default.Face,
                                 fallbackTint = Color(0xFF38BDF8),
                                 modifier = Modifier.size(22.dp).clip(CircleShape),
-                                iconSize = 18.dp
+                                iconSize = 18.dp,
+                                cropBox = person.sampleBox,
+                                uploadAvatarPersonId = person.id,
+                                hasServerAvatar = person.hasAvatar
                             )
                         },
-                        label = { Text("${person.name} (${person.count})") }
+                        label = { Text("${if (person.unnamed) "? ${person.name}" else person.name} (${person.count})") }
                     )
+                }
+            }
+            activePersonId?.let { pid ->
+                peopleList.find { it.id == pid }?.let { activePerson ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F2942)),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "${activePerson.name} • ${activePerson.count} item(s)",
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF38BDF8),
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            TextButton(onClick = { showPeopleManager = true; reloadPeople() }) { Text("Manage") }
+                            TextButton(onClick = { filterByPerson(null) }) { Text("Show All") }
+                        }
+                    }
                 }
             }
         } else {
@@ -1423,25 +1504,141 @@ fun DriveExplorerTab(
         }
 
         tagPersonEntry?.let { entry ->
-            var personNameInput by remember { mutableStateOf("") }
+            var fileThumbUrl by remember(entry.path) { mutableStateOf(entry.thumbUrl) }
+            var filePeople by remember(entry.path) { mutableStateOf(entry.people) }
+            var loadingFilePeople by remember(entry.path) { mutableStateOf(true) }
+            var addNameInput by remember { mutableStateOf("") }
+            var editingFace by remember { mutableStateOf<PersonTag?>(null) }
+            var editNameInput by remember { mutableStateOf("") }
+            var editMergeAll by remember { mutableStateOf(true) }
+            var busyFace by remember { mutableStateOf(false) }
+
+            fun refreshFilePeople() {
+                scope.launch {
+                    loadingFilePeople = true
+                    try {
+                        val (tUrl, ppl) = withContext(Dispatchers.IO) { api.getFilePeople(entry.path) }
+                        if (tUrl.isNotBlank()) fileThumbUrl = tUrl
+                        filePeople = ppl
+                        reloadPeople()
+                    } catch (e: Exception) {
+                        onNotify(e.message ?: "Could not load faces")
+                    } finally {
+                        loadingFilePeople = false
+                    }
+                }
+            }
+
+            LaunchedEffect(entry.path) {
+                refreshFilePeople()
+            }
+
             AlertDialog(
                 onDismissRequest = { tagPersonEntry = null },
-                title = { Text("Tag Person in ${entry.name}") },
+                title = { Text("People in ${entry.name}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (entry.people.isNotEmpty()) {
-                            Text("Tagged: ${entry.people.joinToString { it.name }}", color = Color(0xFF38BDF8), style = MaterialTheme.typography.bodySmall)
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = !busyFace,
+                                onClick = {
+                                    busyFace = true
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { api.scanSingleFile(entry.path) }
+                                            onNotify("Re-detected faces!")
+                                            refreshFilePeople()
+                                            reload(currentPath)
+                                        } catch (e: Exception) {
+                                            onNotify(e.message ?: "Face scan failed")
+                                        } finally {
+                                            busyFace = false
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (busyFace) "Scanning..." else "Re-detect Faces")
+                            }
                         }
-                        if (peopleList.isNotEmpty()) {
-                            Text("Tap an existing person:", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        if (loadingFilePeople) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        if (filePeople.isEmpty() && !loadingFilePeople) {
+                            Text(
+                                "No faces detected in this photo yet. Tap \"Re-detect Faces\" or tag someone manually below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF94A3B8)
+                            )
+                        } else {
+                            filePeople.forEach { fp ->
+                                val useUrl = if (fileThumbUrl.isNotBlank() && fp.box != null) fileThumbUrl else fp.avatarUrl
+                                val useBox = if (fileThumbUrl.isNotBlank() && fp.box != null) fp.box else fp.sampleBox
+                                val useKey = "fp:${entry.path}:${fp.id}:${useBox?.joinToString(",") ?: "full"}"
+                                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        RemoteThumbOrIcon(
+                                            api = api,
+                                            cacheKey = useKey,
+                                            thumbUrl = useUrl,
+                                            fallbackIcon = Icons.Default.Face,
+                                            fallbackTint = Color(0xFF38BDF8),
+                                            modifier = Modifier.size(56.dp).clip(CircleShape).background(Color(0xFF0B1120)),
+                                            iconSize = 28.dp,
+                                            cropBox = useBox,
+                                            uploadAvatarPersonId = if (fp.box != null && !fp.hasAvatar) fp.id else null,
+                                            hasServerAvatar = fp.hasAvatar && fp.box == null
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                if (fp.unnamed) "Add name (${fp.name})" else fp.name,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (fp.unnamed) Color(0xFF38BDF8) else Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                TextButton(onClick = {
+                                                    editingFace = fp
+                                                    editNameInput = if (fp.unnamed) "" else fp.name
+                                                    editMergeAll = true
+                                                }) { Text("Fix Name") }
+                                                TextButton(onClick = {
+                                                    scope.launch {
+                                                        try {
+                                                            withContext(Dispatchers.IO) { api.untagFilePerson(entry.path, fp.id) }
+                                                            onNotify("Removed ${fp.name}")
+                                                            refreshFilePeople()
+                                                            reload(currentPath)
+                                                        } catch (e: Exception) { onNotify(e.message ?: "Remove failed") }
+                                                    }
+                                                }) { Text("Remove", color = Color(0xFFFCA5A5)) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        val namedOptions = peopleList.filter { !it.unnamed && filePeople.none { fp -> fp.id == it.id } }
+                        if (namedOptions.isNotEmpty()) {
+                            Text("Quick-tag an existing person:", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
                             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                peopleList.forEach { p ->
+                                namedOptions.forEach { p ->
                                     FilterChip(selected = false, onClick = {
                                         scope.launch {
                                             try {
                                                 withContext(Dispatchers.IO) { api.tagFilePerson(entry.path, personId = p.id) }
-                                                tagPersonEntry = null
                                                 onNotify("Tagged ${p.name}")
+                                                refreshFilePeople()
                                                 reload(currentPath)
                                             } catch (e: Exception) { onNotify(e.message ?: "Tag failed") }
                                         }
@@ -1450,27 +1647,90 @@ fun DriveExplorerTab(
                             }
                         }
                         OutlinedTextField(
-                            value = personNameInput,
-                            onValueChange = { personNameInput = it },
-                            label = { Text("Or enter new person name") },
-                            singleLine = true
+                            value = addNameInput,
+                            onValueChange = { addNameInput = it },
+                            label = { Text("Add another person by name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 },
                 confirmButton = {
-                    Button(enabled = personNameInput.isNotBlank(), onClick = {
+                    Button(enabled = addNameInput.isNotBlank(), onClick = {
+                        val nm = addNameInput.trim()
                         scope.launch {
                             try {
-                                withContext(Dispatchers.IO) { api.tagFilePerson(entry.path, newName = personNameInput) }
-                                tagPersonEntry = null
-                                onNotify("Tagged $personNameInput")
+                                withContext(Dispatchers.IO) { api.tagFilePerson(entry.path, newName = nm) }
+                                addNameInput = ""
+                                onNotify("Tagged $nm")
+                                refreshFilePeople()
                                 reload(currentPath)
                             } catch (e: Exception) { onNotify(e.message ?: "Tag failed") }
                         }
-                    }) { Text("Tag") }
+                    }) { Text("Add Tag") }
                 },
                 dismissButton = { TextButton(onClick = { tagPersonEntry = null }) { Text("Close") } }
             )
+
+            editingFace?.let { ef ->
+                val namedChoices = peopleList.filter { !it.unnamed && it.id != ef.id }
+                AlertDialog(
+                    onDismissRequest = { editingFace = null },
+                    title = { Text("Who is ${ef.name}?") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = editNameInput,
+                                onValueChange = { editNameInput = it },
+                                label = { Text("Enter name (e.g. Mom, Dad, Kenil)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (namedChoices.isNotEmpty()) {
+                                Text("Or switch/merge into existing person:", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    namedChoices.forEach { np ->
+                                        FilterChip(selected = false, onClick = {
+                                            scope.launch {
+                                                try {
+                                                    withContext(Dispatchers.IO) {
+                                                        api.reassignFilePerson(entry.path, ef.id, np.id, null, editMergeAll)
+                                                    }
+                                                    editingFace = null
+                                                    onNotify(if (editMergeAll) "Merged ${ef.name} → ${np.name}" else "Updated face to ${np.name}")
+                                                    refreshFilePeople()
+                                                    reload(currentPath)
+                                                } catch (e: Exception) { onNotify(e.message ?: "Update failed") }
+                                            }
+                                        }, label = { Text(np.name) })
+                                    }
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = editMergeAll, onCheckedChange = { editMergeAll = it })
+                                Text("Update across all photos (merge cluster)", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(enabled = editNameInput.isNotBlank(), onClick = {
+                            val nm = editNameInput.trim()
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        api.reassignFilePerson(entry.path, ef.id, null, nm, editMergeAll)
+                                    }
+                                    editingFace = null
+                                    onNotify("Saved as $nm")
+                                    refreshFilePeople()
+                                    reload(currentPath)
+                                } catch (e: Exception) { onNotify(e.message ?: "Save failed") }
+                            }
+                        }) { Text("Save") }
+                    },
+                    dismissButton = { TextButton(onClick = { editingFace = null }) { Text("Cancel") } }
+                )
+            }
         }
 
         if (showPeopleManager) {
@@ -1478,6 +1738,7 @@ fun DriveExplorerTab(
             var renameInput by remember { mutableStateOf("") }
             var mergeSource by remember { mutableStateOf<PersonSummary?>(null) }
             var aiLiveStatus by remember { mutableStateOf<AiStatus?>(null) }
+            var showUnnamed by remember { mutableStateOf(true) }
 
             LaunchedEffect(showPeopleManager) {
                 while (showPeopleManager) {
@@ -1491,123 +1752,245 @@ fun DriveExplorerTab(
                 }
             }
 
-            AlertDialog(
+            val visiblePeople = if (showUnnamed) peopleList else peopleList.filter { !it.unnamed }
+
+            Dialog(
                 onDismissRequest = { showPeopleManager = false },
-                title = { Text("People & Gemini Face Grouping") },
-                text = {
-                    Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            enabled = aiLiveStatus?.scanning != true,
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(0.96f).fillMaxHeight(0.88f),
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xFF0F172A)
+                ) {
+                    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                scope.launch {
-                                    try {
-                                        val st = withContext(Dispatchers.IO) { api.startAiScan(false) }
-                                        aiLiveStatus = st
-                                        onNotify(
-                                            if (st.scanTotal > 0) "Scanning ${st.scanTotal} photo/video(s) with Gemini..."
-                                            else "All cached media already scanned (${st.taggedFilesCount} tagged)"
-                                        )
-                                    } catch (e: Exception) { onNotify(e.message ?: "Set Gemini API Key in Settings first") }
-                                }
-                            }
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (aiLiveStatus?.scanning == true) "Scanning ${aiLiveStatus?.scanDone ?: 0}/${aiLiveStatus?.scanTotal ?: 0}..."
-                                else "Scan Media for Faces with Gemini"
-                            )
+                            Text("People (Google Photos View)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            IconButton(onClick = { showPeopleManager = false }) {
+                                Icon(Icons.Default.Close, contentDescription = "Close")
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                enabled = aiLiveStatus?.scanning != true,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            val st = withContext(Dispatchers.IO) { api.startAiScan(false) }
+                                            aiLiveStatus = st
+                                            onNotify(
+                                                if (st.scanTotal > 0) "Scanning ${st.scanTotal} media item(s)..."
+                                                else "All cached media scanned (${st.taggedFilesCount} tagged)"
+                                            )
+                                        } catch (e: Exception) { onNotify(e.message ?: "Scan failed") }
+                                    }
+                                }
+                            ) {
+                                Text(if (aiLiveStatus?.scanning == true) "${aiLiveStatus?.scanDone}/${aiLiveStatus?.scanTotal}" else "Scan New", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                enabled = aiLiveStatus?.scanning != true,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            val st = withContext(Dispatchers.IO) { api.startAutoMergePeople() }
+                                            aiLiveStatus = st
+                                            onNotify("Smart-merging duplicate faces...")
+                                        } catch (e: Exception) { onNotify(e.message ?: "Smart merge failed") }
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Smart Merge", maxLines = 1)
+                            }
                         }
                         aiLiveStatus?.let { st ->
                             Text(
                                 when {
-                                    st.scanning -> "Scanning (${st.scanDone}/${st.scanTotal}): ${st.scanCurrent.substringAfterLast('/')}"
-                                    !st.hasKey -> "Gemini API key not configured on server yet (Settings → Gemini AI)."
-                                    !st.enabled -> "Gemini AI access is turned OFF (Settings → Gemini AI)."
-                                    else -> "Model: ${st.model} • ${st.taggedFilesCount} media tagged • ${st.personCount} person(s)"
+                                    st.scanning -> "Working (${st.scanDone}/${st.scanTotal}): ${st.scanCurrent.substringAfterLast('/')}"
+                                    !st.hasKey -> "Gemini API key missing (Settings → Gemini AI)."
+                                    !st.enabled -> "Gemini AI access is OFF (Settings → Gemini AI)."
+                                    else -> "Model: ${st.model} • ${st.taggedFilesCount} media • ${st.personCount} face group(s)"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (st.scanning) Color(0xFF38BDF8) else Color(0xFF94A3B8)
                             )
                             if (st.scanLastError.isNotBlank()) {
-                                Text("Note: ${st.scanLastError}", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFCA5A5))
+                                Text(st.scanLastError, style = MaterialTheme.typography.labelSmall, color = Color(0xFF93C5FD))
                             }
                         }
-                        if (serverStatus?.vaultEnabled == true && serverStatus?.vaultUnlocked != true) {
-                            Text("Tip: Unlock Vault in Vault & 2FA tab so encrypted photos/thumbnails can also be scanned.", style = MaterialTheme.typography.bodySmall, color = Color(0xFFFBBF24))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(selected = !showUnnamed, onClick = { showUnnamed = false }, label = { Text("Named (${peopleList.count { !it.unnamed }})") })
+                            FilterChip(selected = showUnnamed, onClick = { showUnnamed = true }, label = { Text("All Faces (${peopleList.size})") })
+                            if (mergeSource != null) {
+                                FilterChip(selected = true, onClick = { mergeSource = null }, label = { Text("Cancel Merge") })
+                            }
                         }
-                        if (peopleList.isEmpty()) {
-                            Text("No faces grouped yet. Tap Scan above after uploading photos/videos (or unlock Vault for encrypted files).", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                        if (visiblePeople.isEmpty()) {
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Text("No faces shown. Tap Scan New or switch to All Faces.", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                            }
                         } else {
-                            peopleList.forEach { p ->
-                                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        RemoteThumbOrIcon(
-                                            api = api,
-                                            cacheKey = "av:${p.id}",
-                                            thumbUrl = p.avatarUrl,
-                                            fallbackIcon = Icons.Default.Face,
-                                            fallbackTint = Color(0xFF38BDF8),
-                                            modifier = Modifier.size(44.dp).clip(CircleShape).background(Color(0xFF0B1120)),
-                                            iconSize = 26.dp
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(p.name, fontWeight = FontWeight.SemiBold)
-                                            Text("${p.count} photo/video(s)", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
-                                        }
-                                        TextButton(onClick = { showPeopleManager = false; filterByPerson(p.id) }) { Text("View") }
-                                        TextButton(onClick = {
-                                            showPeopleManager = false
-                                            scope.launch {
-                                                try {
-                                                    val (_, files) = withContext(Dispatchers.IO) { api.getPeople(p.id) }
-                                                    if (files.isEmpty()) onNotify("No media for ${p.name}")
-                                                    else clipTargetEntries = files
-                                                } catch (e: Exception) { onNotify(e.message ?: "Could not load media") }
-                                            }
-                                        }) { Text("Clip") }
-                                        TextButton(onClick = { renameTarget = p; renameInput = if (p.unnamed) "" else p.name }) { Text("Name") }
-                                        if (mergeSource == null) {
-                                            TextButton(onClick = { mergeSource = p; onNotify("Now tap Merge-Into on target person") }) { Text("Merge") }
-                                        } else if (mergeSource!!.id != p.id) {
-                                            TextButton(onClick = {
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(2),
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                gridItems(visiblePeople, key = { it.id }) { p ->
+                                    val avKey = if (p.hasAvatar) "av:${p.id}:srv" else "av:${p.id}:${p.sampleBox?.joinToString(",") ?: "full"}"
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+                                        modifier = Modifier.fillMaxWidth().clickable {
+                                            if (mergeSource != null && mergeSource!!.id != p.id) {
                                                 val src = mergeSource!!
                                                 mergeSource = null
                                                 scope.launch {
                                                     try {
                                                         withContext(Dispatchers.IO) { api.mergePeople(src.id, p.id) }
-                                                        onNotify("Merged ${src.name} into ${p.name}")
+                                                        onNotify("Merged ${src.name} → ${p.name}")
                                                         reloadPeople()
                                                     } catch (e: Exception) { onNotify(e.message ?: "Merge failed") }
                                                 }
-                                            }) { Text("Into ${p.name}") }
+                                            } else {
+                                                showPeopleManager = false
+                                                filterByPerson(p.id)
+                                            }
+                                        }
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            RemoteThumbOrIcon(
+                                                api = api,
+                                                cacheKey = avKey,
+                                                thumbUrl = p.avatarUrl,
+                                                fallbackIcon = Icons.Default.Face,
+                                                fallbackTint = Color(0xFF38BDF8),
+                                                modifier = Modifier.size(72.dp).clip(CircleShape).background(Color(0xFF0B1120)),
+                                                iconSize = 36.dp,
+                                                cropBox = p.sampleBox,
+                                                uploadAvatarPersonId = p.id,
+                                                hasServerAvatar = p.hasAvatar
+                                            )
+                                            Text(
+                                                if (p.unnamed) "Add name (${p.name})" else p.name,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (p.unnamed) Color(0xFF38BDF8) else Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                            Text("${p.count} item(s)", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                                            Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
+                                                IconButton(
+                                                    onClick = { renameTarget = p; renameInput = if (p.unnamed) "" else p.name },
+                                                    modifier = Modifier.size(30.dp)
+                                                ) { Icon(Icons.Default.Edit, contentDescription = "Name", modifier = Modifier.size(16.dp)) }
+                                                IconButton(
+                                                    onClick = {
+                                                        if (mergeSource == null) {
+                                                            mergeSource = p
+                                                            onNotify("Now tap target face to merge ${p.name} into it")
+                                                        } else if (mergeSource!!.id != p.id) {
+                                                            val src = mergeSource!!
+                                                            mergeSource = null
+                                                            scope.launch {
+                                                                try {
+                                                                    withContext(Dispatchers.IO) { api.mergePeople(src.id, p.id) }
+                                                                    onNotify("Merged ${src.name} → ${p.name}")
+                                                                    reloadPeople()
+                                                                } catch (e: Exception) { onNotify(e.message ?: "Merge failed") }
+                                                            }
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(30.dp)
+                                                ) { Icon(Icons.Default.PersonAdd, contentDescription = "Merge", modifier = Modifier.size(16.dp)) }
+                                                IconButton(
+                                                    onClick = {
+                                                        showPeopleManager = false
+                                                        scope.launch {
+                                                            try {
+                                                                val (_, files) = withContext(Dispatchers.IO) { api.getPeople(p.id) }
+                                                                if (files.isEmpty()) onNotify("No media for ${p.name}")
+                                                                else clipTargetEntries = files
+                                                            } catch (e: Exception) { onNotify(e.message ?: "Could not load media") }
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(30.dp)
+                                                ) { Icon(Icons.Default.Movie, contentDescription = "Clip", modifier = Modifier.size(16.dp)) }
+                                                IconButton(
+                                                    onClick = {
+                                                        scope.launch {
+                                                            try {
+                                                                withContext(Dispatchers.IO) { api.deletePerson(p.id) }
+                                                                onNotify("Removed face group ${p.name}")
+                                                                reloadPeople()
+                                                            } catch (e: Exception) { onNotify(e.message ?: "Remove failed") }
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(30.dp)
+                                                ) { Icon(Icons.Default.Delete, contentDescription = "Remove", modifier = Modifier.size(16.dp), tint = Color(0xFFFCA5A5)) }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                },
-                confirmButton = { TextButton(onClick = { showPeopleManager = false }) { Text("Close") } }
-            )
+                }
+            }
             renameTarget?.let { rt ->
+                val namedChoices = peopleList.filter { !it.unnamed && it.id != rt.id }
                 AlertDialog(
                     onDismissRequest = { renameTarget = null },
-                    title = { Text("Name Person") },
-                    text = { OutlinedTextField(value = renameInput, onValueChange = { renameInput = it }, label = { Text("Name (e.g. Mom, Dad)") }, singleLine = true) },
+                    title = { Text("Name ${rt.name}") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = renameInput,
+                                onValueChange = { renameInput = it },
+                                label = { Text("New name (e.g. Mom, Dad, Kenil)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (namedChoices.isNotEmpty()) {
+                                Text("Or merge into existing person:", style = MaterialTheme.typography.bodySmall, color = Color(0xFF94A3B8))
+                                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    namedChoices.forEach { np ->
+                                        FilterChip(selected = false, onClick = {
+                                            scope.launch {
+                                                try {
+                                                    withContext(Dispatchers.IO) { api.mergePeople(rt.id, np.id) }
+                                                    renameTarget = null
+                                                    reloadPeople()
+                                                    onNotify("Merged ${rt.name} → ${np.name}")
+                                                } catch (e: Exception) { onNotify(e.message ?: "Merge failed") }
+                                            }
+                                        }, label = { Text(np.name) })
+                                    }
+                                }
+                            }
+                        }
+                    },
                     confirmButton = {
-                        Button(onClick = {
+                        Button(enabled = renameInput.isNotBlank(), onClick = {
+                            val nm = renameInput.trim()
                             scope.launch {
                                 try {
-                                    withContext(Dispatchers.IO) { api.renamePerson(rt.id, renameInput) }
+                                    withContext(Dispatchers.IO) { api.renamePerson(rt.id, nm) }
                                     renameTarget = null
                                     reloadPeople()
-                                    onNotify("Named ${renameInput.trim()}")
+                                    onNotify("Named $nm")
                                 } catch (e: Exception) { onNotify(e.message ?: "Rename failed") }
                             }
                         }) { Text("Save") }
@@ -2283,6 +2666,12 @@ fun DriveExplorerTab(
                 entry = entry,
                 signed = signed,
                 onSaveToDevice = { triggerSave(entry) },
+                onManagePeople = if (entry.ext in SyncRule.IMAGE_EXTS || entry.ext in SyncRule.VIDEO_EXTS) {
+                    {
+                        viewerData = null
+                        tagPersonEntry = entry
+                    }
+                } else null,
                 onShareFile = {
                     viewerData = null
                     shareEntry = entry
@@ -2645,7 +3034,7 @@ fun BackupAndSettingsTab(
     var aiStatus by remember { mutableStateOf<AiStatus?>(null) }
     var aiEnabledInput by remember { mutableStateOf(true) }
     var aiKeyInput by remember { mutableStateOf("") }
-    var aiModelInput by remember { mutableStateOf("gemini-4-hydrogen") }
+    var aiModelInput by remember { mutableStateOf("gemini-4-helium") }
     var serverUrlInput by remember { mutableStateOf(prefs.serverUrl) }
 
     fun loadStatus() {
@@ -2730,7 +3119,7 @@ fun BackupAndSettingsTab(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-4-neon").forEach { m ->
+                    listOf("gemini-4-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-4-neon").forEach { m ->
                         FilterChip(selected = aiModelInput == m, onClick = { aiModelInput = m }, label = { Text(m) })
                     }
                 }

@@ -1663,6 +1663,62 @@ function renderAiStatus(ai) {
   }
 }
 
+const faceCropCache = new Map();
+const avatarUploadDone = new Set();
+
+function cropFaceToDataUrl(imgUrl, box, { uploadPersonId = '', hasAvatar = false, pad = 0.28 } = {}) {
+  const validBox = Array.isArray(box) && box.length === 4 && (box[2] > box[0]) && (box[3] > box[1]);
+  if (!validBox || hasAvatar || !imgUrl) return Promise.resolve(imgUrl);
+  const key = `${uploadPersonId || imgUrl}|${box.join(',')}`;
+  if (faceCropCache.has(key)) return Promise.resolve(faceCropCache.get(key));
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        const [ymin, xmin, ymax, xmax] = box;
+        const bx = (xmin / 1000) * w;
+        const by = (ymin / 1000) * h;
+        const bw = ((xmax - xmin) / 1000) * w;
+        const bh = ((ymax - ymin) / 1000) * h;
+        const side = Math.min(Math.max(w, h), Math.max(bw, bh) * (1 + pad * 2));
+        const cx = bx + bw / 2;
+        const cy = by + bh / 2;
+        const sx = Math.max(0, Math.min(w - Math.min(side, w), cx - side / 2));
+        const sy = Math.max(0, Math.min(h - Math.min(side, h), cy - side / 2));
+        const sw = Math.min(side, w - sx);
+        const sh = Math.min(side, h - sy);
+        const c = document.createElement('canvas');
+        c.width = 160;
+        c.height = 160;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, 160, 160);
+        const dataUrl = c.toDataURL('image/jpeg', 0.86);
+        faceCropCache.set(key, dataUrl);
+        resolve(dataUrl);
+        if (uploadPersonId && !hasAvatar && !avatarUploadDone.has(uploadPersonId)) {
+          avatarUploadDone.add(uploadPersonId);
+          c.toBlob((blob) => {
+            if (!blob || blob.size > 200 * 1024) return;
+            fetch(`/api/ai/people/${encodeURIComponent(uploadPersonId)}/avatar`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/jpeg', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+              body: blob,
+            }).catch(() => {});
+          }, 'image/jpeg', 0.86);
+        }
+      } catch {
+        resolve(imgUrl);
+      }
+    };
+    img.onerror = () => resolve(imgUrl);
+    img.src = imgUrl;
+  });
+}
+
 function renderPeopleStrip() {
   const strip = $('peopleStrip');
   if (!cachedPeople.length) {
@@ -1674,11 +1730,40 @@ function renderPeopleStrip() {
   strip.innerHTML = '';
   const allBtn = document.createElement('button');
   allBtn.className = `person-chip${!activePersonFilter ? ' active' : ''}`;
-  allBtn.textContent = `All Files`;
-  allBtn.onclick = () => loadDir(currentPath);
+  allBtn.textContent = 'All Files';
+  allBtn.onclick = () => { activePersonFilter = null; loadDir(currentPath); };
   strip.appendChild(allBtn);
 
-  for (const p of cachedPeople) {
+  if (activePersonFilter) {
+    const active = cachedPeople.find((x) => x.id === activePersonFilter);
+    if (active) {
+      const ban = document.createElement('span');
+      ban.className = 'person-filter-banner';
+      const txt = document.createElement('span');
+      txt.textContent = `Showing: ${active.name} (${active.count})`;
+      const ren = document.createElement('button');
+      ren.textContent = 'Rename';
+      ren.style.cssText = 'padding:2px 7px;font-size:11px';
+      ren.onclick = async () => {
+        const next = prompt(`Name for "${active.name}":`, active.unnamed ? '' : active.name);
+        if (!next || !next.trim()) return;
+        await api(`/api/ai/people/${encodeURIComponent(active.id)}/rename`, { method: 'POST', json: { name: next.trim() } });
+        toast(`Renamed to ${next.trim()}`);
+        await loadPeople();
+      };
+      const clp = document.createElement('button');
+      clp.textContent = '🎬 Clip';
+      clp.style.cssText = 'padding:2px 7px;font-size:11px';
+      clp.onclick = async () => {
+        const res = await api(`/api/ai/people?personId=${encodeURIComponent(active.id)}`);
+        openClipModal(res.files || [], `${active.name}_Reel`);
+      };
+      ban.append(txt, ren, clp);
+      strip.appendChild(ban);
+    }
+  }
+
+  for (const p of cachedPeople.slice(0, 40)) {
     const chip = document.createElement('button');
     chip.className = `person-chip${activePersonFilter === p.id ? ' active' : ''}`;
     chip.onclick = () => filterByPerson(p.id);
@@ -1687,8 +1772,9 @@ function renderPeopleStrip() {
     img.src = p.avatarUrl;
     img.alt = p.name;
     img.onerror = () => { img.style.display = 'none'; };
+    cropFaceToDataUrl(p.avatarUrl, p.sampleBox, { uploadPersonId: p.id, hasAvatar: Boolean(p.hasAvatar) }).then((u) => { img.src = u; });
     const lbl = document.createElement('span');
-    lbl.textContent = `${p.name} (${p.count})`;
+    lbl.textContent = `${p.unnamed ? `? ${p.name}` : p.name} (${p.count})`;
     chip.append(img, lbl);
     strip.appendChild(chip);
   }
@@ -1698,6 +1784,7 @@ function renderPeopleGrid() {
   const grid = $('peopleGrid');
   const srcSel = $('mergeSourceSelect');
   const dstSel = $('mergeTargetSelect');
+  const showUnnamed = $('showUnnamedPeopleChk') ? $('showUnnamedPeopleChk').checked : true;
   grid.innerHTML = '';
   srcSel.innerHTML = '';
   dstSel.innerHTML = '';
@@ -1712,39 +1799,46 @@ function renderPeopleGrid() {
       o.textContent = `${p.name} (${p.count})`;
       sel.appendChild(o);
     }
+  }
+  const visible = showUnnamed ? cachedPeople : cachedPeople.filter((p) => !p.unnamed);
+  if (!visible.length) {
+    grid.innerHTML = '<p style="color:var(--muted)">No named people yet. Check "Show unnamed faces" to add names.</p>';
+    return;
+  }
+  for (const p of visible) {
     const card = document.createElement('div');
-    card.className = 'person-card';
+    card.className = `person-card${p.unnamed ? ' unnamed' : ''}`;
     const img = document.createElement('img');
     img.src = p.avatarUrl;
     img.alt = p.name;
+    img.style.cursor = 'pointer';
     img.title = `Click to view all media of ${p.name}`;
     img.onclick = () => filterByPerson(p.id);
+    cropFaceToDataUrl(p.avatarUrl, p.sampleBox, { uploadPersonId: p.id, hasAvatar: Boolean(p.hasAvatar) }).then((u) => { img.src = u; });
     const title = document.createElement('strong');
-    title.textContent = p.name;
+    title.textContent = p.unnamed ? `Add name (${p.name})` : p.name;
+    if (p.unnamed) title.style.color = 'var(--accent)';
     const meta = document.createElement('span');
     meta.style.fontSize = '12px';
     meta.style.color = 'var(--muted)';
     meta.textContent = `${p.count} photo/video(s)`;
     const btnRow = document.createElement('div');
-    btnRow.style.display = 'flex';
-    btnRow.style.gap = '6px';
+    btnRow.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;justify-content:center';
     const bView = document.createElement('button');
     bView.textContent = 'View';
-    bView.style.padding = '4px 8px';
-    bView.style.fontSize = '12px';
+    bView.style.cssText = 'padding:4px 8px;font-size:12px';
     bView.onclick = () => filterByPerson(p.id);
     const bClip = document.createElement('button');
-    bClip.textContent = '🎬 Clip';
-    bClip.style.padding = '4px 8px';
-    bClip.style.fontSize = '12px';
+    bClip.textContent = '🎬';
+    bClip.title = 'Create Highlight Clip';
+    bClip.style.cssText = 'padding:4px 8px;font-size:12px';
     bClip.onclick = async () => {
       const res = await api(`/api/ai/people?personId=${encodeURIComponent(p.id)}`);
       openClipModal(res.files || [], `${p.name}_Reel`);
     };
     const bRename = document.createElement('button');
-    bRename.textContent = 'Rename';
-    bRename.style.padding = '4px 8px';
-    bRename.style.fontSize = '12px';
+    bRename.textContent = p.unnamed ? 'Name' : 'Rename';
+    bRename.style.cssText = 'padding:4px 8px;font-size:12px';
     bRename.onclick = async () => {
       const next = prompt(`Name for "${p.name}":`, p.unnamed ? '' : p.name);
       if (!next || !next.trim()) return;
@@ -1752,7 +1846,17 @@ function renderPeopleGrid() {
       toast(`Renamed to ${next.trim()}`);
       await loadPeople();
     };
-    btnRow.append(bView, bClip, bRename);
+    const bDel = document.createElement('button');
+    bDel.textContent = '✕';
+    bDel.title = 'Remove person cluster';
+    bDel.style.cssText = 'padding:4px 7px;font-size:11px;color:#fca5a5';
+    bDel.onclick = async () => {
+      if (!confirm(`Remove "${p.name}" face group? (Does NOT delete any photo/video.)`)) return;
+      await api(`/api/ai/people/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+      toast(`Removed ${p.name}`);
+      await loadPeople();
+    };
+    btnRow.append(bView, bClip, bRename, bDel);
     card.append(img, title, meta, btnRow);
     grid.appendChild(card);
   }
@@ -1802,6 +1906,18 @@ $('scanPeopleBtn').onclick = async () => {
     toast('Started Gemini AI scan in background!');
   } catch (err) { toast(err.message, 5000); }
 };
+if ($('autoMergePeopleBtn')) {
+  $('autoMergePeopleBtn').onclick = async () => {
+    try {
+      const st = await api('/api/ai/people/automerge', { method: 'POST', json: {} });
+      renderAiStatus(st);
+      toast('Started Smart Duplicate Face Merge in background!');
+    } catch (err) { toast(err.message, 5000); }
+  };
+}
+if ($('showUnnamedPeopleChk')) {
+  $('showUnnamedPeopleChk').onchange = () => renderPeopleGrid();
+}
 $('refreshPeopleBtn').onclick = () => loadPeople().catch((e) => toast(e.message));
 $('mergePeopleBtn').onclick = async () => {
   try {
@@ -1813,17 +1929,150 @@ $('mergePeopleBtn').onclick = async () => {
     await loadPeople();
   } catch (err) { toast(err.message, 4500); }
 };
-$('previewPeopleBtn').onclick = async () => {
-  if (!activePreviewPath) return;
+
+let photoPeopleTargetPath = '';
+async function openPhotoPeopleModal(filePath) {
+  photoPeopleTargetPath = filePath;
+  $('photoPeopleTitle').textContent = `People in ${filePath.split('/').pop()}`;
+  $('photoPeopleList').innerHTML = '<p style="color:var(--muted)">Loading detected faces...</p>';
+  $('photoPeopleModal').classList.remove('hidden');
   try {
-    const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(activePreviewPath)}`);
-    const names = (cur.people || []).map((p) => p.name).join(', ') || 'None';
-    const newName = prompt(`Tagged people: ${names}\n\nEnter a person name to tag in this file (or leave blank to cancel):`);
-    if (!newName || !newName.trim()) return;
-    await api('/api/ai/file/tag', { method: 'POST', json: { path: activePreviewPath, newName: newName.trim() } });
-    toast(`Tagged "${newName.trim()}"`);
-    await Promise.all([loadPeople(), loadDir(currentPath)]);
-  } catch (err) { toast(err.message, 4500); }
+    if (!cachedPeople.length) await loadPeople();
+    const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(filePath)}`);
+    renderPhotoPeopleList(cur.people || [], cur.thumbUrl || '');
+  } catch (err) {
+    $('photoPeopleList').textContent = err.message;
+  }
+}
+
+function renderPhotoPeopleList(ppl, thumbUrl) {
+  const wrap = $('photoPeopleList');
+  wrap.innerHTML = '';
+  if (!ppl.length) {
+    wrap.innerHTML = '<p style="color:var(--muted);font-size:13px">No faces tagged yet. Click "Re-detect Faces" or add a name below.</p>';
+    return;
+  }
+  for (const p of ppl) {
+    const row = document.createElement('div');
+    row.className = 'face-edit-row';
+    const img = document.createElement('img');
+    img.className = 'face-crop-thumb';
+    img.src = thumbUrl || p.avatarUrl;
+    if (thumbUrl && p.box) {
+      cropFaceToDataUrl(thumbUrl, p.box, { pad: 0.3 }).then((u) => { img.src = u; });
+    } else if (p.avatarUrl) {
+      cropFaceToDataUrl(p.avatarUrl, p.sampleBox, { uploadPersonId: p.id, hasAvatar: Boolean(p.hasAvatar) }).then((u) => { img.src = u; });
+    }
+    const info = document.createElement('div');
+    info.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:6px';
+    const nameLbl = document.createElement('strong');
+    nameLbl.textContent = p.unnamed ? `${p.name} (unnamed)` : p.name;
+    const controls = document.createElement('div');
+    controls.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center';
+    const nameInp = document.createElement('input');
+    nameInp.type = 'text';
+    nameInp.placeholder = 'Fix name...';
+    nameInp.value = p.unnamed ? '' : p.name;
+    nameInp.style.cssText = 'flex:1;min-width:110px;padding:4px 8px;font-size:12px';
+    const pickSel = document.createElement('select');
+    pickSel.style.cssText = 'max-width:150px;padding:4px;font-size:12px';
+    const emptyOpt = document.createElement('option');
+    emptyOpt.value = '';
+    emptyOpt.textContent = 'Or switch to...';
+    pickSel.appendChild(emptyOpt);
+    for (const kp of cachedPeople.filter((x) => x.id !== p.id && !x.unnamed)) {
+      const o = document.createElement('option');
+      o.value = kp.id;
+      o.textContent = kp.name;
+      pickSel.appendChild(o);
+    }
+    const mergeChkLbl = document.createElement('label');
+    mergeChkLbl.style.cssText = 'font-size:11px;display:inline-flex;align-items:center;gap:4px';
+    const mergeChk = document.createElement('input');
+    mergeChk.type = 'checkbox';
+    mergeChk.checked = true;
+    mergeChkLbl.append(mergeChk, document.createTextNode('All photos'));
+    const bSave = document.createElement('button');
+    bSave.textContent = 'Save';
+    bSave.className = 'primary';
+    bSave.style.cssText = 'padding:4px 10px;font-size:12px';
+    bSave.onclick = async () => {
+      try {
+        const picked = pickSel.value;
+        const typed = nameInp.value.trim();
+        if (!picked && !typed) return toast('Enter a name or pick an existing person');
+        await api('/api/ai/file/reassign', {
+          method: 'POST',
+          json: {
+            path: photoPeopleTargetPath,
+            oldPersonId: p.id,
+            newPersonId: picked || '',
+            newName: picked ? '' : typed,
+            mergeAll: mergeChk.checked,
+          },
+        });
+        toast('Updated person tag!');
+        await Promise.all([loadPeople(), loadDir(currentPath)]);
+        const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(photoPeopleTargetPath)}`);
+        renderPhotoPeopleList(cur.people || [], cur.thumbUrl || '');
+      } catch (err) { toast(err.message, 4500); }
+    };
+    const bRem = document.createElement('button');
+    bRem.textContent = 'Remove';
+    bRem.style.cssText = 'padding:4px 8px;font-size:12px;color:#fca5a5';
+    bRem.onclick = async () => {
+      try {
+        await api('/api/ai/file/untag', {
+          method: 'POST',
+          json: { path: photoPeopleTargetPath, personId: p.id },
+        });
+        toast(`Removed ${p.name} from photo`);
+        await Promise.all([loadPeople(), loadDir(currentPath)]);
+        const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(photoPeopleTargetPath)}`);
+        renderPhotoPeopleList(cur.people || [], cur.thumbUrl || '');
+      } catch (err) { toast(err.message, 4500); }
+    };
+    controls.append(nameInp, pickSel, mergeChkLbl, bSave, bRem);
+    info.append(nameLbl, controls);
+    row.append(img, info);
+    wrap.appendChild(row);
+  }
+}
+
+if ($('photoPeopleCloseBtn')) {
+  $('photoPeopleCloseBtn').onclick = () => $('photoPeopleModal').classList.add('hidden');
+}
+if ($('photoRedetectBtn')) {
+  $('photoRedetectBtn').onclick = async () => {
+    if (!photoPeopleTargetPath) return;
+    try {
+      toast('Re-detecting faces in this photo with Gemini...');
+      await api('/api/ai/scan', { method: 'POST', json: { path: photoPeopleTargetPath } });
+      await Promise.all([loadPeople(), loadDir(currentPath)]);
+      const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(photoPeopleTargetPath)}`);
+      renderPhotoPeopleList(cur.people || [], cur.thumbUrl || '');
+      toast('Face detection updated!');
+    } catch (err) { toast(err.message, 4500); }
+  };
+}
+if ($('photoAddPersonBtn')) {
+  $('photoAddPersonBtn').onclick = async () => {
+    const nm = $('photoAddPersonInput').value.trim();
+    if (!nm || !photoPeopleTargetPath) return;
+    try {
+      await api('/api/ai/file/tag', { method: 'POST', json: { path: photoPeopleTargetPath, newName: nm } });
+      $('photoAddPersonInput').value = '';
+      await Promise.all([loadPeople(), loadDir(currentPath)]);
+      const cur = await api(`/api/ai/file/people?path=${encodeURIComponent(photoPeopleTargetPath)}`);
+      renderPhotoPeopleList(cur.people || [], cur.thumbUrl || '');
+      toast(`Tagged "${nm}"`);
+    } catch (err) { toast(err.message, 4500); }
+  };
+}
+
+$('previewPeopleBtn').onclick = () => {
+  if (!activePreviewPath) return;
+  openPhotoPeopleModal(activePreviewPath);
 };
 $('disableEmailOtpBtn').onclick = async () => {
   await api('/api/vault/recovery/disable', { method: 'POST', json: { method: 'email' } });

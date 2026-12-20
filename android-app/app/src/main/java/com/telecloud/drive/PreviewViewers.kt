@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -124,6 +125,7 @@ fun ZeroDownloadViewerDialog(
     entry: DriveEntry,
     signed: SignedUrls,
     onSaveToDevice: () -> Unit,
+    onManagePeople: (() -> Unit)? = null,
     onShareFile: (() -> Unit)? = null,
     onDeleteFile: (() -> Unit)? = null,
     onDismiss: () -> Unit
@@ -180,20 +182,41 @@ fun ZeroDownloadViewerDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Box {
-                        IconButton(
-                            onClick = { showMoreMenu = true },
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color(0x990B1120))
-                        ) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = Color.White)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (onManagePeople != null) {
+                            IconButton(
+                                onClick = onManagePeople,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color(0x990B1120))
+                            ) {
+                                Icon(Icons.Default.Face, contentDescription = "People in Photo", tint = Color(0xFF38BDF8))
+                            }
                         }
-                        DropdownMenu(
-                            expanded = showMoreMenu,
-                            onDismissRequest = { showMoreMenu = false }
-                        ) {
-                            DropdownMenuItem(
+                        Box {
+                            IconButton(
+                                onClick = { showMoreMenu = true },
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color(0x990B1120))
+                            ) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "Options", tint = Color.White)
+                            }
+                            DropdownMenu(
+                                expanded = showMoreMenu,
+                                onDismissRequest = { showMoreMenu = false }
+                            ) {
+                                if (onManagePeople != null) {
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Face, contentDescription = null) },
+                                        text = { Text("People in Photo / Fix Names") },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            onManagePeople()
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
                                 leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
                                 text = { Text("Save to Device") },
                                 onClick = {
@@ -221,14 +244,15 @@ fun ZeroDownloadViewerDialog(
                                     }
                                 )
                             }
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
-                                text = { Text("Close Viewer") },
-                                onClick = {
-                                    showMoreMenu = false
-                                    onDismiss()
-                                }
-                            )
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Default.Close, contentDescription = null) },
+                                    text = { Text("Close Viewer") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        onDismiss()
+                                    }
+                                )
+                            }
                         }
                     }
                 }

@@ -7,7 +7,11 @@ import java.util.Locale
 data class PersonTag(
     val id: String,
     val name: String,
-    val unnamed: Boolean = false
+    val unnamed: Boolean = false,
+    val box: List<Int>? = null,
+    val sampleBox: List<Int>? = null,
+    val hasAvatar: Boolean = false,
+    val avatarUrl: String = ""
 )
 
 data class PersonSummary(
@@ -16,6 +20,9 @@ data class PersonSummary(
     val unnamed: Boolean = false,
     val count: Int = 0,
     val avatarUrl: String = "",
+    val sampleThumbUrl: String = "",
+    val sampleBox: List<Int>? = null,
+    val hasAvatar: Boolean = false,
     val files: List<String> = emptyList()
 )
 
@@ -23,7 +30,7 @@ data class AiStatus(
     val enabled: Boolean = true,
     val hasKey: Boolean = false,
     val keyMasked: String = "",
-    val model: String = "gemini-4-hydrogen",
+    val model: String = "gemini-4-helium",
     val personCount: Int = 0,
     val taggedFilesCount: Int = 0,
     val scanning: Boolean = false,

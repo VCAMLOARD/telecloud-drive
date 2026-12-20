@@ -7,7 +7,7 @@ const { keyOf, norm } = require('./index-store');
 const { detectImageMime } = require('./thumbs');
 const { isSearchableDoc, extractTextFromBuffer } = require('./content-search');
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_GEMINI_MODEL = 'gemini-4-helium';
 const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 function httpsPostJsonIpv4(urlStr, headers, bodyObj, timeoutMs = 45000) {
@@ -181,10 +181,16 @@ class PeopleAiStore {
     for (const p of Object.values(this.data.people)) {
       const files = fileMap.get(p.id) || [];
       if (!files.length && p.unnamed) continue;
+      const hasAvatar = Boolean(p.avatarFile && fs.existsSync(path.join(this.avatarsDir, path.basename(p.avatarFile))));
       let avatarUrl = `/api/ai/people/${encodeURIComponent(p.id)}/avatar`;
+      let sampleThumbUrl = '';
       if (origin && signToken) {
         const st = signToken(`ai-avatar:${p.id}`);
         avatarUrl = `${origin}/api/ai/people/${encodeURIComponent(p.id)}/avatar?st=${encodeURIComponent(st)}&u=${encodeURIComponent(username)}`;
+        if (p.samplePath && this.thumbs.has(p.samplePath)) {
+          const tst = signToken(p.samplePath);
+          sampleThumbUrl = `${origin}/api/fs/thumb?path=${encodeURIComponent(p.samplePath)}&st=${encodeURIComponent(tst)}&u=${encodeURIComponent(username)}`;
+        }
       }
       list.push({
         id: p.id,
@@ -195,7 +201,9 @@ class PeopleAiStore {
         files,
         samplePath: p.samplePath || files[0] || '',
         sampleBox: p.sampleBox || null,
+        hasAvatar,
         avatarUrl,
+        sampleThumbUrl,
       });
     }
     list.sort((a, b) => {
@@ -206,7 +214,7 @@ class PeopleAiStore {
     return list;
   }
 
-  getFilePeople(filePath) {
+  getFilePeople(filePath, { origin = '', username = '', signToken = null } = {}) {
     const rec = this.data.media[keyOf(filePath)];
     if (!rec || !rec.detections) return [];
     const seen = new Set();
@@ -216,11 +224,20 @@ class PeopleAiStore {
       const p = this.data.people[det.personId];
       if (!p) continue;
       seen.add(det.personId);
+      const hasAvatar = Boolean(p.avatarFile && fs.existsSync(path.join(this.avatarsDir, path.basename(p.avatarFile))));
+      let avatarUrl = `/api/ai/people/${encodeURIComponent(p.id)}/avatar`;
+      if (origin && signToken) {
+        const st = signToken(`ai-avatar:${p.id}`);
+        avatarUrl = `${origin}/api/ai/people/${encodeURIComponent(p.id)}/avatar?st=${encodeURIComponent(st)}&u=${encodeURIComponent(username)}`;
+      }
       out.push({
         id: p.id,
         name: p.name,
         unnamed: Boolean(p.unnamed),
         box: det.box || null,
+        sampleBox: p.sampleBox || null,
+        hasAvatar,
+        avatarUrl,
         note: det.note || '',
       });
     }
@@ -351,8 +368,104 @@ class PeopleAiStore {
     const rec = this.data.media[k];
     if (!rec) return [];
     rec.detections = (rec.detections || []).filter((d) => d.personId !== personId);
+    this._cleanupOrphanUnnamed(personId);
     this._save();
     return this.getFilePeople(filePath);
+  }
+
+  _cleanupOrphanUnnamed(personId) {
+    const p = this.data.people[personId];
+    if (!p || !p.unnamed) return;
+    const stillUsed = Object.values(this.data.media).some((m) => (m.detections || []).some((d) => d.personId === personId));
+    if (!stillUsed) {
+      if (p.avatarFile) {
+        try { fs.unlinkSync(path.join(this.avatarsDir, path.basename(p.avatarFile))); } catch {}
+      }
+      delete this.data.people[personId];
+    }
+  }
+
+  reassignFilePerson(filePath, { oldPersonId, newPersonId = '', newName = '', mergeAll = false }) {
+    const p = norm(filePath);
+    const k = keyOf(p);
+    const rec = this.data.media[k];
+    if (!rec) throw Object.assign(new Error('File has not been scanned yet'), { status: 404 });
+    const src = this.data.people[oldPersonId];
+    if (!src) throw Object.assign(new Error('Original person not found'), { status: 404 });
+
+    const cleanName = String(newName || '').trim().slice(0, 60);
+    let targetId = String(newPersonId || '').trim();
+
+    if (mergeAll) {
+      if (!targetId) {
+        if (!cleanName) throw Object.assign(new Error('Provide a person or new name'), { status: 400 });
+        const existing = Object.values(this.data.people).find((x) => x.id !== oldPersonId && x.name.toLowerCase() === cleanName.toLowerCase());
+        if (existing) {
+          this.mergePeople(oldPersonId, existing.id);
+        } else {
+          this.renamePerson(oldPersonId, cleanName);
+        }
+      } else if (targetId !== oldPersonId) {
+        this.mergePeople(oldPersonId, targetId);
+      }
+      return this.getFilePeople(p);
+    }
+
+    const oldDet = (rec.detections || []).find((d) => d.personId === oldPersonId);
+    if (!oldDet) throw Object.assign(new Error('Person is not tagged in this photo'), { status: 404 });
+
+    if (!targetId) {
+      if (!cleanName) throw Object.assign(new Error('Provide a person or new name'), { status: 400 });
+      const existing = Object.values(this.data.people).find((x) => x.name.toLowerCase() === cleanName.toLowerCase());
+      if (existing) {
+        targetId = existing.id;
+      } else {
+        targetId = `p_${crypto.randomBytes(6).toString('hex')}`;
+        this.data.people[targetId] = {
+          id: targetId,
+          name: cleanName,
+          unnamed: false,
+          description: oldDet.note || '',
+          samplePath: p,
+          sampleBox: oldDet.box || null,
+          avatarFile: '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      }
+    }
+    if (!this.data.people[targetId]) throw Object.assign(new Error('Target person not found'), { status: 404 });
+    if (targetId === oldPersonId) return this.getFilePeople(p);
+
+    const alreadyHasTarget = rec.detections.some((d) => d.personId === targetId);
+    if (alreadyHasTarget) {
+      rec.detections = rec.detections.filter((d) => d.personId !== oldPersonId);
+    } else {
+      oldDet.personId = targetId;
+    }
+    const dst = this.data.people[targetId];
+    if (!dst.samplePath) {
+      dst.samplePath = p;
+      dst.sampleBox = oldDet.box || null;
+    }
+    dst.updatedAt = Date.now();
+    this._cleanupOrphanUnnamed(oldPersonId);
+    this._save();
+    return this.getFilePeople(p);
+  }
+
+  deletePerson(personId) {
+    const p = this.data.people[personId];
+    if (!p) throw Object.assign(new Error('Person not found'), { status: 404 });
+    for (const rec of Object.values(this.data.media)) {
+      rec.detections = (rec.detections || []).filter((d) => d.personId !== personId);
+    }
+    if (p.avatarFile) {
+      try { fs.unlinkSync(path.join(this.avatarsDir, path.basename(p.avatarFile))); } catch {}
+    }
+    delete this.data.people[personId];
+    this._save();
+    return { ok: true };
   }
 
   onFileDeleted(filePath) {
@@ -467,19 +580,35 @@ class PeopleAiStore {
       throw Object.assign(new Error('Thumbnail not cached yet for this file. Open or generate thumbnails first.'), { status: 400 });
     }
 
+    const countMap = new Map();
+    for (const entry of Object.values(this.data.media)) {
+      for (const det of entry.detections || []) {
+        if (det.personId) countMap.set(det.personId, (countMap.get(det.personId) || 0) + 1);
+      }
+    }
     const knownPeople = Object.values(this.data.people)
-      .sort((a, b) => (a.unnamed === b.unnamed ? b.updatedAt - a.updatedAt : a.unnamed ? 1 : -1))
-      .slice(0, 20);
+      .filter((x) => (countMap.get(x.id) || 0) > 0 || !x.unnamed)
+      .sort((a, b) => {
+        if (a.unnamed !== b.unnamed) return a.unnamed ? 1 : -1;
+        const cb = countMap.get(b.id) || 0;
+        const ca = countMap.get(a.id) || 0;
+        if (cb !== ca) return cb - ca;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      })
+      .slice(0, 24);
 
     const parts = [];
     const catalogDesc = [];
     let refImgs = 0;
     for (const person of knownPeople) {
-      catalogDesc.push(`- id="${person.id}", name="${person.name}", cue="${person.description || ''}"`);
-      if (refImgs < 6) {
+      const hasCrop = Boolean(person.avatarFile && fs.existsSync(path.join(this.avatarsDir, path.basename(person.avatarFile))));
+      const boxNote = !hasCrop && Array.isArray(person.sampleBox) ? `, faceBox=[${person.sampleBox.join(',')}]` : '';
+      catalogDesc.push(`- id="${person.id}", name="${person.name}", cue="${person.description || ''}"${boxNote}`);
+      if (refImgs < 12) {
         const av = this.getAvatar(person.id);
         if (av && av.buf && av.buf.length <= 200 * 1024) {
-          parts.push({ text: `Reference image for person id="${person.id}" (${person.name}):` });
+          const focusNote = av.box ? ` Focus ONLY on the person whose face is at box [ymin,xmin,ymax,xmax]=[${av.box.join(',')}].` : ' This is a cropped close-up of this person.';
+          parts.push({ text: `Reference image for person id="${person.id}" (${person.name}).${focusNote}` });
           parts.push({ inlineData: { mimeType: av.mime, data: av.buf.toString('base64') } });
           refImgs++;
         }
@@ -487,12 +616,12 @@ class PeopleAiStore {
     }
 
     const promptText = [
-      'Analyze the TARGET image below and detect: (1) all clearly visible human faces/people, (2) any readable printed/handwritten text (OCR), and (3) short scene/object tags.',
+      'Analyze the TARGET image below and detect: (1) each clearly visible foreground human face (skip blurry tiny background crowd/posters), (2) any readable printed/handwritten text (OCR), and (3) short scene/object tags.',
       catalogDesc.length
-        ? `Known people catalog:\n${catalogDesc.join('\n')}\nMatch a detected person to a known person id ONLY when clearly the same person; otherwise set matchedPersonId to null.`
-        : 'No known people yet; set matchedPersonId to null for each detected person.',
+        ? `Known people catalog:\n${catalogDesc.join('\n')}\nMatch a detected face to an existing person id whenever it is the same individual (even from a different angle, lighting, smile, or video frame). Do NOT invent a duplicate cluster when a face matches a reference.`
+        : 'No known people yet; set matchedPersonId to null for each detected face.',
       'Return JSON matching: {"people":[{"matchedPersonId":string|null,"labelHint":string,"box":[ymin,xmin,ymax,xmax]}],"ocrText":string,"tags":string[]}',
-      'Coordinates must be integers 0..1000 around the face/head. Return empty people array if no person is visible.',
+      'CRITICAL: "box" MUST be tight integer coordinates 0..1000 around THAT person\'s face/head (never null). Return empty people array if no clear human face is visible.',
     ].join('\n\n');
 
     parts.push({ text: `${promptText}\n\nTARGET image (${path.basename(p)}):` });
@@ -608,6 +737,132 @@ class PeopleAiStore {
       }
       this.scanState.running = false;
       this.scanState.currentPath = '';
+      this.scanState.finishedAt = Date.now();
+    })().catch((e) => {
+      this.scanState.running = false;
+      this.scanState.lastError = e.message;
+    });
+
+    return this.getStatus();
+  }
+
+  startAutoMergeDuplicates() {
+    this._requireAiReady();
+    if (this.scanState.running) return this.getStatus();
+
+    const countMap = new Map();
+    for (const entry of Object.values(this.data.media)) {
+      const node = this.index.get(entry.path);
+      if (!node || node.type !== 'file') continue;
+      for (const det of entry.detections || []) {
+        if (det.personId) countMap.set(det.personId, (countMap.get(det.personId) || 0) + 1);
+      }
+    }
+    const candidates = Object.values(this.data.people)
+      .filter((p) => (countMap.get(p.id) || 0) > 0 && this.getAvatar(p.id))
+      .sort((a, b) => {
+        if (a.unnamed !== b.unnamed) return a.unnamed ? 1 : -1;
+        return (countMap.get(b.id) || 0) - (countMap.get(a.id) || 0);
+      });
+
+    const unnamedList = candidates.filter((p) => p.unnamed);
+    const batchSize = 10;
+    const totalBatches = Math.ceil(unnamedList.length / batchSize);
+    if (candidates.length < 2 || totalBatches === 0) {
+      return this.getStatus();
+    }
+
+    this.scanState = {
+      running: true,
+      done: 0,
+      total: totalBatches,
+      currentPath: 'Smart-merging duplicate faces...',
+      lastError: '',
+      finishedAt: 0,
+    };
+
+    (async () => {
+      let mergedTotal = 0;
+      const anchorCache = () => Object.values(this.data.people)
+        .filter((p) => (countMap.get(p.id) || 0) > 0 && this.getAvatar(p.id))
+        .sort((a, b) => {
+          if (a.unnamed !== b.unnamed) return a.unnamed ? 1 : -1;
+          return (countMap.get(b.id) || 0) - (countMap.get(a.id) || 0);
+        })
+        .slice(0, 8);
+
+      for (let b = 0; b < totalBatches; b++) {
+        this.scanState.currentPath = `Smart Merge batch ${b + 1}/${totalBatches}...`;
+        const anchors = anchorCache();
+        const batch = unnamedList
+          .slice(b * batchSize, (b + 1) * batchSize)
+          .filter((p) => this.data.people[p.id] && !anchors.some((a) => a.id === p.id));
+
+        if (!batch.length) {
+          this.scanState.done++;
+          continue;
+        }
+
+        const parts = [];
+        const desc = [];
+        const shownIds = new Set();
+        const attach = (person, role) => {
+          if (shownIds.has(person.id)) return;
+          const av = this.getAvatar(person.id);
+          if (!av || !av.buf || av.buf.length > 200 * 1024) return;
+          shownIds.add(person.id);
+          const boxTxt = av.box ? ` (face at [ymin,xmin,ymax,xmax]=[${av.box.join(',')}])` : ' (cropped face)';
+          desc.push(`- ${role} id="${person.id}" name="${person.name}" cue="${person.description || ''}"${boxTxt}`);
+          parts.push({ text: `${role} id="${person.id}" (${person.name})${boxTxt}:` });
+          parts.push({ inlineData: { mimeType: av.mime, data: av.buf.toString('base64') } });
+        };
+
+        for (const a of anchors) attach(a, 'ANCHOR');
+        for (const item of batch) attach(item, 'CANDIDATE');
+
+        parts.push({
+          text: [
+            'Compare the people below and group duplicates that are CLEARLY the exact same human individual (same face structure, age, gender, skin tone, hair).',
+            'NEVER merge two different people (e.g., two different women, or parent and child). NEVER merge two named ANCHOR people together.',
+            'For each group of duplicates, set keepId to the ANCHOR or named id (or first candidate id) and mergeIds to the duplicate CANDIDATE ids.',
+            'Return JSON: {"groups":[{"keepId":string,"mergeIds":string[]}]} (empty groups array if no confident duplicates).',
+            desc.join('\n'),
+          ].join('\n\n'),
+        });
+
+        try {
+          const { raw } = await this._geminiGenerateContent(parts, {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+          }, 60000);
+          const textOut = raw?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '{}';
+          let parsed = {};
+          try { parsed = JSON.parse(textOut); } catch {
+            const m = /\{[\s\S]*\}/.exec(textOut);
+            if (m) parsed = JSON.parse(m[0]);
+          }
+          for (const g of Array.isArray(parsed.groups) ? parsed.groups : []) {
+            const keepId = String(g.keepId || '');
+            if (!this.data.people[keepId]) continue;
+            for (const mid of Array.isArray(g.mergeIds) ? g.mergeIds : []) {
+              const srcId = String(mid || '');
+              const src = this.data.people[srcId];
+              if (!src || srcId === keepId || !src.unnamed) continue;
+              this.mergePeople(srcId, keepId);
+              countMap.set(keepId, (countMap.get(keepId) || 0) + (countMap.get(srcId) || 0));
+              countMap.delete(srcId);
+              mergedTotal++;
+            }
+          }
+        } catch (e) {
+          this.scanState.lastError = `Batch ${b + 1}: ${e.message}`;
+        }
+        this.scanState.done++;
+        await new Promise((r) => setTimeout(r, 900));
+      }
+      this.scanState.running = false;
+      this.scanState.currentPath = '';
+      this.scanState.lastError = mergedTotal > 0 ? `Merged ${mergedTotal} duplicate cluster(s)!` : (this.scanState.lastError || 'No confident duplicates found.');
       this.scanState.finishedAt = Date.now();
     })().catch((e) => {
       this.scanState.running = false;

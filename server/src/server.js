@@ -165,7 +165,7 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, {
       ok: true,
       service: 'telecloud-drive',
-      version: '1.5.10',
+      version: '1.5.11',
       uptimeSec: Math.round(process.uptime()),
       tgAuthorized: adminWs.storage.authorized,
       usersCount: manager.userRecords.size,
@@ -826,14 +826,46 @@ async function handleApi(req, res, u) {
     return sendJson(res, 200, { ok: true, person: merged });
   }
 
+  if (req.method === 'POST' && pathname === '/api/ai/people/automerge') {
+    return sendJson(res, 202, peopleAi.startAutoMergeDuplicates());
+  }
+
+  const delPersonMatch = /^\/api\/ai\/people\/([^/]+)$/.exec(pathname);
+  if (req.method === 'DELETE' && delPersonMatch) {
+    return sendJson(res, 200, peopleAi.deletePerson(decodeURIComponent(delPersonMatch[1])));
+  }
+
   if (req.method === 'GET' && pathname === '/api/ai/file/people') {
     const p = norm(u.searchParams.get('path') || '/');
-    return sendJson(res, 200, { path: p, people: peopleAi.getFilePeople(p) });
+    const orig = originOf(req);
+    const node = index.get(p);
+    let thumbUrl = '';
+    if (node && thumbs.has(p)) {
+      const st = auth.signStreamToken(p);
+      thumbUrl = `${orig}/api/fs/thumb?path=${encodeURIComponent(p)}&st=${encodeURIComponent(st)}&u=${encodeURIComponent(ws.username)}`;
+    }
+    const people = peopleAi.getFilePeople(p, {
+      origin: orig,
+      username: ws.username,
+      signToken: (target) => auth.signStreamToken(target),
+    });
+    return sendJson(res, 200, { path: p, thumbUrl, people });
   }
 
   if (req.method === 'POST' && pathname === '/api/ai/file/tag') {
     const body = await readJsonBody(req);
     const ppl = peopleAi.tagFile(body.path, { personId: body.personId, newName: body.newName });
+    return sendJson(res, 200, { ok: true, people: ppl });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/file/reassign') {
+    const body = await readJsonBody(req);
+    const ppl = peopleAi.reassignFilePerson(body.path, {
+      oldPersonId: body.oldPersonId,
+      newPersonId: body.newPersonId,
+      newName: body.newName,
+      mergeAll: Boolean(body.mergeAll),
+    });
     return sendJson(res, 200, { ok: true, people: ppl });
   }
 
@@ -1228,7 +1260,7 @@ async function boot() {
   }
 
   server.listen(PORT, HOST, () => {
-    log(`TeleCloud Drive v1.5.10 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
+    log(`TeleCloud Drive v1.5.11 listening at http://${HOST}:${PORT} (WebDAV at ${MOUNT_PREFIX}/, users: ${manager.userRecords.size})`);
   });
 
   if (DIRECT_HTTPS_DOMAIN) {

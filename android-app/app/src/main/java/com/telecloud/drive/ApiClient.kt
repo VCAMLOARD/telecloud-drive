@@ -185,6 +185,12 @@ class ApiClient(private val prefs: AppPrefs) {
         )
     }
 
+    private fun parseBox(arr: JSONArray?): List<Int>? {
+        if (arr == null || arr.length() != 4) return null
+        val list = (0..3).map { arr.optInt(it, 0) }
+        return if (list[2] > list[0] && list[3] > list[1]) list else null
+    }
+
     private fun parseEntries(arr: JSONArray): List<DriveEntry> =
         (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
@@ -195,7 +201,11 @@ class ApiClient(private val prefs: AppPrefs) {
                     PersonTag(
                         id = po.optString("id"),
                         name = po.optString("name"),
-                        unnamed = po.optBoolean("unnamed", false)
+                        unnamed = po.optBoolean("unnamed", false),
+                        box = parseBox(po.optJSONArray("box")),
+                        sampleBox = parseBox(po.optJSONArray("sampleBox")),
+                        hasAvatar = po.optBoolean("hasAvatar", false),
+                        avatarUrl = po.optString("avatarUrl", "")
                     )
                 }
             } else emptyList()
@@ -706,7 +716,7 @@ class ApiClient(private val prefs: AppPrefs) {
             enabled = o.optBoolean("enabled", true),
             hasKey = o.optBoolean("hasKey", false),
             keyMasked = o.optString("keyMasked", ""),
-            model = o.optString("model", "gemini-4-hydrogen"),
+            model = o.optString("model", "gemini-4-helium"),
             personCount = o.optInt("personCount", 0),
             taggedFilesCount = o.optInt("taggedFilesCount", 0),
             scanning = sp?.optBoolean("running", false) ?: false,
@@ -731,6 +741,9 @@ class ApiClient(private val prefs: AppPrefs) {
                 unnamed = p.optBoolean("unnamed", false),
                 count = p.optInt("count", 0),
                 avatarUrl = p.optString("avatarUrl", ""),
+                sampleThumbUrl = p.optString("sampleThumbUrl", ""),
+                sampleBox = parseBox(p.optJSONArray("sampleBox")),
+                hasAvatar = p.optBoolean("hasAvatar", false),
                 files = files
             )
         }
@@ -739,12 +752,66 @@ class ApiClient(private val prefs: AppPrefs) {
         return ppl to entries
     }
 
+    fun getFilePeople(path: String): Pair<String, List<PersonTag>> {
+        val o = authGet("/api/ai/file/people?path=${enc(path)}")
+        val thumbUrl = o.optString("thumbUrl", "")
+        val arr = o.optJSONArray("people") ?: JSONArray()
+        val ppl = (0 until arr.length()).mapNotNull { i ->
+            val po = arr.optJSONObject(i) ?: return@mapNotNull null
+            PersonTag(
+                id = po.optString("id"),
+                name = po.optString("name"),
+                unnamed = po.optBoolean("unnamed", false),
+                box = parseBox(po.optJSONArray("box")),
+                sampleBox = parseBox(po.optJSONArray("sampleBox")),
+                hasAvatar = po.optBoolean("hasAvatar", false),
+                avatarUrl = po.optString("avatarUrl", "")
+            )
+        }
+        return thumbUrl to ppl
+    }
+
+    fun uploadPersonAvatar(personId: String, jpegBytes: ByteArray) {
+        val body = jpegBytes.toRequestBody("image/jpeg".toMediaType())
+        val req = Request.Builder()
+            .url("${baseUrl()}/api/ai/people/${enc(personId)}/avatar")
+            .header("Authorization", "Bearer ${prefs.authToken}")
+            .post(body)
+            .build()
+        execJson(req)
+    }
+
+    fun startAutoMergePeople(): AiStatus =
+        parseAiStatus(authPost("/api/ai/people/automerge", JSONObject()))
+
+    fun scanSingleFile(path: String) {
+        authPost("/api/ai/scan", JSONObject().put("path", path))
+    }
+
+    fun deletePerson(personId: String) {
+        authDelete("/api/ai/people/${enc(personId)}")
+    }
+
     fun renamePerson(personId: String, name: String) {
         authPost("/api/ai/people/${enc(personId)}/rename", JSONObject().put("name", name.trim()))
     }
 
     fun mergePeople(sourceId: String, targetId: String) {
         authPost("/api/ai/people/merge", JSONObject().put("sourceId", sourceId).put("targetId", targetId))
+    }
+
+    fun reassignFilePerson(path: String, oldPersonId: String, newPersonId: String?, newName: String?, mergeAll: Boolean) {
+        val payload = JSONObject()
+            .put("path", path)
+            .put("oldPersonId", oldPersonId)
+            .put("mergeAll", mergeAll)
+        if (!newPersonId.isNullOrBlank()) payload.put("newPersonId", newPersonId)
+        if (!newName.isNullOrBlank()) payload.put("newName", newName.trim())
+        authPost("/api/ai/file/reassign", payload)
+    }
+
+    fun untagFilePerson(path: String, personId: String) {
+        authPost("/api/ai/file/untag", JSONObject().put("path", path).put("personId", personId))
     }
 
     fun tagFilePerson(path: String, newName: String? = null, personId: String? = null) {

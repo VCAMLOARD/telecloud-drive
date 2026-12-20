@@ -263,6 +263,36 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   background: var(--bg);
   cursor: pointer;
 }
+.person-card.unnamed {
+  border-style: dashed;
+}
+.face-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.face-crop-thumb {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--bg);
+  flex-shrink: 0;
+}
+.person-filter-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(56,189,248,.16);
+  border: 1px solid var(--accent);
+  font-size: 12px;
+}
 .tile-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile-meta { font-size: 11px; color: var(--muted); margin-top: 3px; }
 .tile-btns { display: flex; gap: 4px; flex-wrap: wrap; justify-content: center; margin-top: auto; }
